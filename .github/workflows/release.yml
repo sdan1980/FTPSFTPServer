@@ -1,0 +1,103 @@
+name: Build & Release macOS Universal App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-universal:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Self-Test Suite
+        run: swift run ServerSelfTest
+
+      - name: Build Universal Binaries (arm64 + x86_64)
+        run: |
+          swift build -c release --arch arm64 --arch x86_64 --product FTPSFTPServer
+          swift build -c release --arch arm64 --arch x86_64 --product PortBinder
+
+      - name: Generate AppIcon.icns & Assemble Universal .app / .dmg / .zip
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.0"; fi
+
+          mkdir -p Resources dist .build
+          swiftc scripts/generate-icon.swift -o .build/generate-icon -framework AppKit -framework ImageIO
+          .build/generate-icon Resources/AppIcon.icns
+
+          BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+          APP="dist/FTPSFTPServer.app"
+          rm -rf "$APP"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+          cp "$BIN_DIR/FTPSFTPServer" "$APP/Contents/MacOS/FTPSFTPServer"
+          cp "$BIN_DIR/PortBinder" "$APP/Contents/MacOS/PortBinder"
+          cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+          chmod +x "$APP/Contents/MacOS/FTPSFTPServer" "$APP/Contents/MacOS/PortBinder"
+
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>zh_CN</string>
+              <key>CFBundleExecutable</key>
+              <string>FTPSFTPServer</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.github.ftpsftpserver</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>FTP &amp; SFTP Server</string>
+              <key>CFBundleDisplayName</key>
+              <string>FTP &amp; SFTP Server</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${VERSION}</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>11.0</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSPrincipalClass</key>
+              <string>NSApplication</string>
+              <key>NSLocalNetworkUsageDescription</key>
+              <string>用于在局域网内提供 FTP / SFTP 文件共享与 Bonjour 服务发现。</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP"
+          lipo -info "$APP/Contents/MacOS/FTPSFTPServer"
+
+          # 打包 Universal .dmg
+          STAGING=".build/dmg-staging"
+          rm -rf "$STAGING"
+          mkdir -p "$STAGING"
+          cp -R "$APP" "$STAGING/FTPSFTPServer.app"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname "FTP & SFTP Server" -srcfolder "$STAGING" -ov -format UDZO "dist/FTPSFTPServer-${VERSION}-Universal.dmg"
+
+          # 同时打包 .zip 方便直接解压
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent FTPSFTPServer.app "FTPSFTPServer-${VERSION}-Universal.zip")
+
+      - name: Upload Release Artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.dmg
+            dist/*.zip

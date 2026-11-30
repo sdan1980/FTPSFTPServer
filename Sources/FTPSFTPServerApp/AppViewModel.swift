@@ -1,0 +1,359 @@
+import Foundation
+import AppKit
+import Combine
+import ServerCore
+
+public final class AppViewModel: ObservableObject {
+    public let coordinator = ServerCoordinator()
+
+    @Published public var config: ServerConfig
+    @Published public var presets: [DirectoryPreset]
+    @Published public var status: ServiceStatus = .stopped
+    @Published public var interfaces: [NetworkInterfaceInfo] = []
+    @Published public var selectedDisplayIP: String = "127.0.0.1"
+    @Published public var snapshot: TrafficSnapshot = .empty
+    @Published public var downloadHistory: [Double] = Array(repeating: 0, count: 60)
+    @Published public var uploadHistory: [Double] = Array(repeating: 0, count: 60)
+    @Published public var logs: [LogEntry] = []
+    @Published public var toastMessage: String? = nil
+
+    // 端口文本绑定（避免输入过程中数字解析抖动）
+    @Published public var ftpPortText: String
+    @Published public var sftpPortText: String
+    @Published public var pasvStartText: String
+    @Published public var pasvEndText: String
+
+    public var onMenuBarNeedsUpdate: ((ServiceStatus, TrafficSnapshot) -> Void)?
+    public var onOpenMainWindow: (() -> Void)?
+
+    private var metricsTimer: Timer?
+    private var toastWorkItem: DispatchWorkItem?
+
+    public init() {
+        let loaded = ServerCoordinator.loadSavedConfig()
+        self.config = loaded
+        self.presets = ServerCoordinator.loadSavedPresets()
+        self.ftpPortText = String(loaded.ftpPort)
+        self.sftpPortText = String(loaded.sftpPort)
+        self.pasvStartText = String(loaded.ftpPassivePortStart)
+        self.pasvEndText = String(loaded.ftpPassivePortEnd)
+
+        coordinator.onStatusChanged = { [weak self] newStatus in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.status = newStatus
+                self.onMenuBarNeedsUpdate?(newStatus, self.snapshot)
+            }
+        }
+
+        coordinator.onLogAppended = { [weak self] entry in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.logs.append(entry)
+                if self.logs.count > 500 {
+                    self.logs.removeFirst(self.logs.count - 500)
+                }
+            }
+        }
+
+        coordinator.networkMonitor.startMonitoring { [weak self] list in
+            DispatchQueue.main.async {
+                self?.applyInterfaces(list)
+            }
+        }
+
+        metricsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let snap = self.coordinator.tracker.sampleSnapshot()
+            self.snapshot = snap
+            self.downloadHistory.append(snap.downloadSpeedBps)
+            if self.downloadHistory.count > 60 {
+                self.downloadHistory.removeFirst(self.downloadHistory.count - 60)
+            }
+            self.uploadHistory.append(snap.uploadSpeedBps)
+            if self.uploadHistory.count > 60 {
+                self.uploadHistory.removeFirst(self.uploadHistory.count - 60)
+            }
+            self.onMenuBarNeedsUpdate?(self.status, snap)
+        }
+    }
+
+    deinit {
+        metricsTimer?.invalidate()
+        coordinator.networkMonitor.stopMonitoring()
+    }
+
+    private func applyInterfaces(_ list: [NetworkInterfaceInfo]) {
+        interfaces = list
+        if config.bindAddress != "0.0.0.0" {
+            // 若已绑定单个网卡且该网卡仍然存在，则展示该网卡 IP
+            if list.contains(where: { $0.ipAddress == config.bindAddress }) {
+                selectedDisplayIP = config.bindAddress
+                return
+            }
+        }
+        if !list.contains(where: { $0.ipAddress == selectedDisplayIP }) {
+            selectedDisplayIP = list.first?.ipAddress ?? "127.0.0.1"
+        }
+    }
+
+    public func refreshInterfaces() {
+        applyInterfaces(NetworkInterfaceMonitor.enumerateInterfaces())
+        showToast("已刷新本机网卡列表")
+    }
+
+    /// 根据当前绑定模式返回应展示接入地址的网卡列表
+    public var displayInterfaces: [NetworkInterfaceInfo] {
+        if config.bindAddress == "0.0.0.0" {
+            if interfaces.isEmpty {
+                return [NetworkInterfaceInfo(bsdName: "lo0", displayName: "本机回环", ipAddress: "127.0.0.1")]
+            }
+            return interfaces
+        } else {
+            if let matched = interfaces.first(where: { $0.ipAddress == config.bindAddress }) {
+                return [matched]
+            }
+            return [NetworkInterfaceInfo(bsdName: "custom", displayName: "指定地址", ipAddress: config.bindAddress)]
+        }
+    }
+
+    public var isEditingLocked: Bool {
+        status == .starting || status.isRunning
+    }
+
+    public var needsPrivilegeForCurrentPorts: Bool {
+        (config.enableFTP && parsedPort(ftpPortText, fallback: config.ftpPort) < 1024)
+            || (config.enableSFTP && parsedPort(sftpPortText, fallback: config.sftpPort) < 1024)
+    }
+
+    // MARK: - 配置同步与目录选择
+
+    private func parsedPort(_ text: String, fallback: UInt16) -> UInt16 {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let val = UInt16(trimmed), val >= 1 {
+            return val
+        }
+        return fallback
+    }
+
+    public func syncPortInputsToConfig() -> Bool {
+        if config.enableFTP {
+            guard let p = UInt16(ftpPortText.trimmingCharacters(in: .whitespaces)), p >= 1 else {
+                status = .error("FTP 端口无效，请输入 1-65535 之间的数字。")
+                return false
+            }
+            config.ftpPort = p
+            let ps = UInt16(pasvStartText.trimmingCharacters(in: .whitespaces)) ?? 50000
+            let pe = UInt16(pasvEndText.trimmingCharacters(in: .whitespaces)) ?? 50100
+            config.ftpPassivePortStart = max(1024, min(ps, pe))
+            config.ftpPassivePortEnd = max(config.ftpPassivePortStart, pe)
+            pasvStartText = String(config.ftpPassivePortStart)
+            pasvEndText = String(config.ftpPassivePortEnd)
+        }
+        if config.enableSFTP {
+            guard let p = UInt16(sftpPortText.trimmingCharacters(in: .whitespaces)), p >= 1 else {
+                status = .error("SFTP 端口无效，请输入 1-65535 之间的数字。")
+                return false
+            }
+            config.sftpPort = p
+        }
+        return true
+    }
+
+    public func chooseDirectory() {
+        guard !isEditingLocked else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择要共享的目录"
+        panel.prompt = "选择目录"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+
+        let expanded = (config.rootDirectory as NSString).expandingTildeInPath
+        let currentURL = URL(fileURLWithPath: expanded, isDirectory: true)
+        if FileManager.default.fileExists(atPath: currentURL.path) {
+            panel.directoryURL = currentURL
+        }
+
+        if panel.runModal() == .OK, let url = panel.url {
+            config.rootDirectory = url.path
+            ServerCoordinator.saveConfig(config)
+        }
+    }
+
+    public func openSharedDirectoryInFinder() {
+        let expanded = (config.rootDirectory as NSString).expandingTildeInPath
+        NSWorkspace.shared.open(URL(fileURLWithPath: expanded, isDirectory: true))
+    }
+
+    public func regeneratePassword() {
+        guard !isEditingLocked else { return }
+        config.password = ServerConfig.generateRandomPassword(length: 8)
+        ServerCoordinator.saveConfig(config)
+        showToast("已生成新随机密码")
+    }
+
+    // MARK: - 常用目录预设 & 运行中实时限速
+
+    public func applyPreset(_ preset: DirectoryPreset) {
+        guard !isEditingLocked else { return }
+        config.rootDirectory = preset.path
+        config.permission = preset.permission
+        ServerCoordinator.saveConfig(config)
+        showToast("已切换预设：\(preset.name)")
+    }
+
+    public func saveCurrentAsPreset() {
+        let expanded = (config.rootDirectory as NSString).expandingTildeInPath
+        let folderName = URL(fileURLWithPath: expanded).lastPathComponent
+        let label = "\(folderName.isEmpty ? "根目录" : folderName)（\(config.permission.shortName)）"
+        if let idx = presets.firstIndex(where: { $0.path == config.rootDirectory && $0.permission == config.permission }) {
+            presets[idx].name = label
+        } else {
+            presets.append(DirectoryPreset(name: label, path: config.rootDirectory, permission: config.permission))
+        }
+        ServerCoordinator.savePresets(presets)
+        showToast("已保存常用预设：\(label)")
+    }
+
+    public func removePreset(id: UUID) {
+        presets.removeAll { $0.id == id }
+        ServerCoordinator.savePresets(presets)
+    }
+
+    public func applyLiveSpeedLimits() {
+        coordinator.updateSpeedLimits(
+            downloadMBps: config.maxDownloadSpeedMBps,
+            uploadMBps: config.maxUploadSpeedMBps
+        )
+        ServerCoordinator.saveConfig(config)
+        let dText = config.maxDownloadSpeedMBps > 0 ? String(format: "%.0f MB/s", config.maxDownloadSpeedMBps) : "不限"
+        let uText = config.maxUploadSpeedMBps > 0 ? String(format: "%.0f MB/s", config.maxUploadSpeedMBps) : "不限"
+        showToast("限速已更新：下载 \(dText) / 上传 \(uText)")
+    }
+
+    // MARK: - 启停与退出
+
+    public func startServer() {
+        guard syncPortInputsToConfig() else { return }
+        if config.bindAddress != "0.0.0.0" {
+            selectedDisplayIP = config.bindAddress
+        } else if !displayInterfaces.contains(where: { $0.ipAddress == selectedDisplayIP }) {
+            selectedDisplayIP = displayInterfaces.first?.ipAddress ?? "127.0.0.1"
+        }
+        coordinator.start(config: config)
+    }
+
+    public func requestStopServer() {
+        let active = coordinator.tracker.activeCount()
+        if active > 0 {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "当前仍有 \(active) 个活跃连接"
+            alert.informativeText = "停止服务器将立即中断所有正在进行的下载或上传任务，确定要停止吗？"
+            alert.addButton(withTitle: "强制停止")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() != .alertFirstButtonReturn {
+                return
+            }
+        }
+        coordinator.stop()
+        snapshot = .empty
+    }
+
+    public func toggleServer() {
+        if status.isRunning {
+            requestStopServer()
+        } else if status != .starting {
+            startServer()
+        }
+    }
+
+    public func requestQuitApp() {
+        let active = coordinator.tracker.activeCount()
+        if status.isRunning && active > 0 {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "当前仍有 \(active) 个设备正在连接"
+            alert.informativeText = "退出应用将停止所有 FTP / SFTP 服务并中断正在传输的文件，确定要退出吗？"
+            alert.addButton(withTitle: "停止并退出")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() != .alertFirstButtonReturn {
+                return
+            }
+        }
+        coordinator.stop()
+        NSApp.terminate(nil)
+    }
+
+    public func kickConnection(id: UUID) {
+        coordinator.tracker.disconnect(id: id)
+        showToast("已断开该设备连接")
+    }
+
+    public func clearLogs() {
+        coordinator.clearLogs()
+        logs.removeAll()
+    }
+
+    // MARK: - 接入地址构造与剪贴板
+
+    public func ftpAddress(ip: String) -> String {
+        let port = config.ftpPort
+        if config.ftpAllowAnonymous {
+            return port == 21 ? "ftp://\(ip)" : "ftp://\(ip):\(port)"
+        }
+        let userPart = config.username.isEmpty ? "" : "\(config.username)@"
+        return port == 21 ? "ftp://\(userPart)\(ip)" : "ftp://\(userPart)\(ip):\(port)"
+    }
+
+    public func sftpAddress(ip: String) -> String {
+        let port = config.sftpPort
+        if config.sftpAllowAnonymous {
+            return port == 22 ? "sftp://\(ip)" : "sftp://\(ip):\(port)"
+        }
+        let userPart = config.username.isEmpty ? "" : "\(config.username)@"
+        return port == 22 ? "sftp://\(userPart)\(ip)" : "sftp://\(userPart)\(ip):\(port)"
+    }
+
+    public func sftpCommand(ip: String) -> String {
+        if config.sftpAllowAnonymous {
+            return config.sftpPort == 22 ? "sftp \(ip)" : "sftp -P \(config.sftpPort) \(ip)"
+        }
+        let user = config.username.isEmpty ? "share" : config.username
+        return config.sftpPort == 22 ? "sftp \(user)@\(ip)" : "sftp -P \(config.sftpPort) \(user)@\(ip)"
+    }
+
+    public func qrPayload(ip: String, proto: ServerProtocol) -> String {
+        switch proto {
+        case .ftp:
+            if config.ftpAllowAnonymous {
+                return "ftp://\(ip):\(config.ftpPort)"
+            }
+            return "ftp://\(config.username):\(config.password)@\(ip):\(config.ftpPort)"
+        case .sftp:
+            if config.sftpAllowAnonymous {
+                return "sftp://\(ip):\(config.sftpPort)"
+            }
+            return "sftp://\(config.username):\(config.password)@\(ip):\(config.sftpPort)"
+        }
+    }
+
+    public func copyToClipboard(_ text: String, label: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        showToast("已复制\(label)")
+    }
+
+    public func showToast(_ message: String) {
+        toastWorkItem?.cancel()
+        toastMessage = message
+        let item = DispatchWorkItem { [weak self] in
+            self?.toastMessage = nil
+        }
+        toastWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: item)
+    }
+}
