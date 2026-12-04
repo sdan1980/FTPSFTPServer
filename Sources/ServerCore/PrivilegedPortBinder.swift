@@ -95,21 +95,28 @@ public enum PrivilegedPortBinder {
     private static func bindViaHelper(_ requests: [PortBindRequest]) throws -> [UInt16: Int32] {
         guard let helperPath = locateHelperBinary() else {
             throw SocketError.privilegedBindFailed(
-                "未找到特权端口绑定助手 PortBinder。请改用 1024 以上端口（如 2121 / 2222），或重新构建完整应用包。"
+                L10n.t(
+                    "未找到特权端口绑定助手 PortBinder。请改用 1024 以上端口（如 2121 / 2222），或重新构建完整应用包。",
+                    "Privileged port helper PortBinder was not found. Use a port above 1024 (e.g. 2121 / 2222) or rebuild the complete app bundle."
+                )
             )
         }
 
         // 在 0o700 私有临时目录中创建 0o600 Unix Socket（root 天然可连，杜绝本机其他低权限进程抢连注入）
         let tempDir = "/tmp/ftpsftp-bind-\(UUID().uuidString.prefix(12))"
         guard mkdir(tempDir, 0o700) == 0 else {
-            throw SocketError.privilegedBindFailed("无法创建临时移交目录 (errno=\(errno))")
+            throw SocketError.privilegedBindFailed(
+                L10n.t("无法创建临时移交目录 (errno=\(errno))", "Failed to create temporary handoff directory (errno=\(errno))")
+            )
         }
         let socketPath = "\(tempDir)/s.sock"
 
         let rawServerFD = socket(AF_UNIX, SOCK_STREAM, 0)
         guard rawServerFD >= 0 else {
             rmdir(tempDir)
-            throw SocketError.privilegedBindFailed("无法创建本地移交通道 (errno=\(errno))")
+            throw SocketError.privilegedBindFailed(
+                L10n.t("无法创建本地移交通道 (errno=\(errno))", "Failed to create local handoff socket (errno=\(errno))")
+            )
         }
 
         let fdCloseLock = NSLock()
@@ -150,7 +157,9 @@ public enum PrivilegedPortBinder {
             }
         }
         guard bindRes == 0, listen(rawServerFD, 1) == 0 else {
-            throw SocketError.privilegedBindFailed("本地移交通道初始化失败 (errno=\(errno))")
+            throw SocketError.privilegedBindFailed(
+                L10n.t("本地移交通道初始化失败 (errno=\(errno))", "Failed to initialize local handoff channel (errno=\(errno))")
+            )
         }
         chmod(socketPath, 0o600)
 
@@ -162,8 +171,12 @@ public enum PrivilegedPortBinder {
         let appleScriptEscaped = shellCmd
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        let portListText = requests.map { "\($0.port)" }.joined(separator: "、")
-        let appleScript = "do shell script \"\(appleScriptEscaped)\" with prompt \"FTP & SFTP Server 需要管理员授权以监听默认端口（\(portListText)）。文件服务本身仍将以当前普通用户权限运行。\" with administrator privileges"
+        let portListText = requests.map { "\($0.port)" }.joined(separator: L10n.t("、", ", "))
+        let promptText = L10n.t(
+            "FTP & SFTP Server 需要管理员授权以监听默认端口（\(portListText)）。文件服务本身仍将以当前普通用户权限运行。",
+            "FTP & SFTP Server needs administrator permission to listen on privileged port(s) (\(portListText)). The file server itself still runs as your standard user."
+        )
+        let appleScript = "do shell script \"\(appleScriptEscaped)\" with prompt \"\(promptText)\" with administrator privileges"
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -216,7 +229,9 @@ public enum PrivilegedPortBinder {
             let clientFD = accept(rawServerFD, nil, nil)
             guard clientFD >= 0 else {
                 resultLock.lock()
-                receiveError = SocketError.privilegedBindFailed("接收特权端口移交连接失败")
+                receiveError = SocketError.privilegedBindFailed(
+                    L10n.t("接收特权端口移交连接失败", "Failed to accept privileged port handoff connection")
+                )
                 resultLock.unlock()
                 return
             }
@@ -233,7 +248,9 @@ public enum PrivilegedPortBinder {
             guard getpeereid(clientFD, &peerUID, &peerGID) == 0,
                   (peerUID == 0 || peerUID == geteuid()) else {
                 resultLock.lock()
-                receiveError = SocketError.privilegedBindFailed("拒绝来自未授权进程的连接请求")
+                receiveError = SocketError.privilegedBindFailed(
+                    L10n.t("拒绝来自未授权进程的连接请求", "Rejected handoff connection from unauthorized process")
+                )
                 resultLock.unlock()
                 return
             }
@@ -281,7 +298,9 @@ public enum PrivilegedPortBinder {
             timeoutWork.cancel()
             SocketHelpers.shutdownOnly(rawServerFD)
             group.wait()
-            throw SocketError.privilegedBindFailed("无法拉起系统管理员授权框：\(error.localizedDescription)")
+            throw SocketError.privilegedBindFailed(
+                L10n.t("无法拉起系统管理员授权框：\(error.localizedDescription)", "Failed to launch administrator authorization prompt: \(error.localizedDescription)")
+            )
         }
 
         process.waitUntilExit()
@@ -302,12 +321,14 @@ public enum PrivilegedPortBinder {
 
         if wasCancelled {
             for fd in fds.values { SocketHelpers.closeQuietly(fd) }
-            throw SocketError.privilegedBindFailed("已取消服务启动。")
+            throw SocketError.privilegedBindFailed(L10n.t("已取消服务启动。", "Server startup cancelled."))
         }
 
         if timedOut {
             for fd in fds.values { SocketHelpers.closeQuietly(fd) }
-            throw SocketError.privilegedBindFailed("等待管理员授权超时（120 秒），请重试或改用 1024 以上端口。")
+            throw SocketError.privilegedBindFailed(
+                L10n.t("等待管理员授权超时（120 秒），请重试或改用 1024 以上端口。", "Administrator authorization timed out (120s). Please try again or use a port above 1024.")
+            )
         }
 
         if process.terminationStatus != 0 {
@@ -315,9 +336,19 @@ public enum PrivilegedPortBinder {
             let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
             let errStr = String(data: errData, encoding: .utf8) ?? ""
             if errStr.contains("-128") || errStr.lowercased().contains("cancel") {
-                throw SocketError.privilegedBindFailed("已取消管理员授权。你也可以将端口修改为 1024 以上（如 2121 / 2222）以无需授权直接启动。")
+                throw SocketError.privilegedBindFailed(
+                    L10n.t(
+                        "已取消管理员授权。你也可以将端口修改为 1024 以上（如 2121 / 2222）以无需授权直接启动。",
+                        "Administrator authorization was cancelled. You can also switch to ports above 1024 (e.g. 2121 / 2222) to start without elevation."
+                    )
+                )
             }
-            throw SocketError.privilegedBindFailed("特权端口授权失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
+            throw SocketError.privilegedBindFailed(
+                L10n.t(
+                    "特权端口授权失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))",
+                    "Privileged port authorization failed: \(errStr.trimmingCharacters(in: .whitespacesAndNewlines))"
+                )
+            )
         }
 
         if let err = recvErr {
@@ -327,7 +358,9 @@ public enum PrivilegedPortBinder {
 
         guard fds.count == requests.count else {
             for fd in fds.values { SocketHelpers.closeQuietly(fd) }
-            throw SocketError.privilegedBindFailed("未能完整接收到所有特权端口句柄，请重试。")
+            throw SocketError.privilegedBindFailed(
+                L10n.t("未能完整接收到所有特权端口句柄，请重试。", "Failed to receive all privileged port sockets. Please try again.")
+            )
         }
 
         return fds
@@ -367,7 +400,7 @@ public enum PrivilegedPortBinder {
         }
 
         guard n == 7 else {
-            throw SocketError.privilegedBindFailed("特权端口移交协议读取异常")
+            throw SocketError.privilegedBindFailed(L10n.t("特权端口移交协议读取异常", "Failed to read privileged port handoff protocol payload"))
         }
 
         let port = (UInt16(payload[0]) << 8) | UInt16(payload[1])

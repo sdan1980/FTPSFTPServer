@@ -97,7 +97,7 @@ public final class FTPServer {
             if pr < 0 {
                 if errno == EINTR { continue }
                 if shouldStop() { break }
-                logHandler(.error, "FTP", "监听 poll 异常 (errno=\(errno))，退出监听循环")
+                logHandler(.error, "FTP", L10n.t("监听 poll 异常 (errno=\(errno))，退出监听循环", "Listener poll error (errno=\(errno)); exiting accept loop"))
                 break
             }
             if pr == 0 {
@@ -105,7 +105,7 @@ public final class FTPServer {
             }
             if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
                 if !shouldStop() {
-                    logHandler(.warning, "FTP", "监听 Socket 状态异常，停止接收新连接")
+                    logHandler(.warning, "FTP", L10n.t("监听 Socket 状态异常，停止接收新连接", "Listener socket in abnormal state; stopping accept loop"))
                 }
                 break
             }
@@ -122,17 +122,17 @@ public final class FTPServer {
                 if err == EINTR || err == ECONNABORTED || err == EAGAIN { continue }
                 if shouldStop() { break }
                 if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
-                    logHandler(.warning, "FTP", "系统句柄或内存紧张 (errno=\(err))，暂缓接收新连接")
+                    logHandler(.warning, "FTP", L10n.t("系统句柄或内存紧张 (errno=\(err))，暂缓接收新连接", "System descriptor or memory pressure (errno=\(err)); throttling accepts"))
                     Thread.sleep(forTimeInterval: 0.1)
                     continue
                 }
-                logHandler(.error, "FTP", "accept 发生不可恢复错误 (errno=\(err))，退出监听")
+                logHandler(.error, "FTP", L10n.t("accept 发生不可恢复错误 (errno=\(err))，退出监听", "Unrecoverable accept error (errno=\(err)); exiting listener"))
                 break
             }
 
             guard tryAcquireSessionSlot() else {
                 let peer = SocketHelpers.getPeerAddress(fd: clientFD)
-                logHandler(.warning, "FTP", "并发连接已达上限(\(maxConnections))，拒绝来自 \(peer) 的连接")
+                logHandler(.warning, "FTP", L10n.t("并发连接已达上限(\(maxConnections))，拒绝来自 \(peer) 的连接", "Connection limit reached (\(maxConnections)); rejected \(peer)"))
                 if let busy = "421 Too many connections, please try again later.\r\n".data(using: .utf8) {
                     try? SocketHelpers.writeAll(fd: clientFD, data: busy)
                 }
@@ -214,14 +214,14 @@ private final class FTPSession {
         ) { [weak self] in
             self?.forceDisconnect()
         }
-        logHandler(.info, "FTP", "新连接来自 \(remoteAddress)")
+        logHandler(.info, "FTP", L10n.t("新连接来自 \(remoteAddress)", "New connection from \(remoteAddress)"))
 
         defer {
             closePassiveListener()
             closeActiveDataFD()
             SocketHelpers.closeQuietly(controlFD)
             tracker.unregisterConnection(sessionID)
-            logHandler(.info, "FTP", "连接已断开：\(remoteAddress)")
+            logHandler(.info, "FTP", L10n.t("连接已断开：\(remoteAddress)", "Disconnected: \(remoteAddress)"))
         }
 
         guard sendReply("220 FTP & SFTP Server Ready (UTF-8)") else { return }
@@ -399,18 +399,18 @@ private final class FTPSession {
             isAuthenticated = true
             isAnonymous = true
             tracker.updateUsername(id: sessionID, username: "anonymous")
-            logHandler(.info, "FTP", "\(remoteAddress) 匿名登录成功")
+            logHandler(.info, "FTP", L10n.t("\(remoteAddress) 匿名登录成功", "\(remoteAddress) logged in anonymously"))
             return sendReply("230 Anonymous login successful.")
         }
         if ConstantTime.equals(user, config.username) && ConstantTime.equals(password, config.password) {
             isAuthenticated = true
             isAnonymous = false
             tracker.updateUsername(id: sessionID, username: user)
-            logHandler(.info, "FTP", "\(remoteAddress) 用户 \(user) 登录成功")
+            logHandler(.info, "FTP", L10n.t("\(remoteAddress) 用户 \(user) 登录成功", "\(remoteAddress) user \(user) logged in"))
             return sendReply("230 Login successful.")
         }
         authFailureCount += 1
-        logHandler(.warning, "FTP", "\(remoteAddress) 用户 \(user) 登录失败（账密错误，第 \(authFailureCount) 次）")
+        logHandler(.warning, "FTP", L10n.t("\(remoteAddress) 用户 \(user) 登录失败（账密错误，第 \(authFailureCount) 次）", "\(remoteAddress) user \(user) authentication failed (attempt #\(authFailureCount))"))
         Thread.sleep(forTimeInterval: 0.3)
         if authFailureCount >= maxAuthFailures {
             sendReply("421 Too many failed login attempts.")
@@ -532,7 +532,7 @@ private final class FTPSession {
         let targetPort = (UInt16(parts[4]) << 8) | UInt16(parts[5])
         // P1-2: 防止 FTP Bounce (SSRF) 攻击，PORT 目标 IP 必须与当前控制连接对端 IP 一致
         guard let peerIP = SocketHelpers.getPeerIPv4Address(fd: controlFD), peerIP == targetHost else {
-            logHandler(.warning, "FTP", "拒绝异常 PORT 请求 \(targetHost):\(targetPort)（与来源 \(remoteAddress) 不匹配）")
+            logHandler(.warning, "FTP", L10n.t("拒绝异常 PORT 请求 \(targetHost):\(targetPort)（与来源 \(remoteAddress) 不匹配）", "Rejected PORT request \(targetHost):\(targetPort) (mismatch with peer \(remoteAddress))"))
             return sendReply("504 PORT target IP must match control connection IP.")
         }
         guard targetPort >= 1024 else {
@@ -743,7 +743,7 @@ private final class FTPSession {
         }
 
         tracker.updateCurrentFile(id: sessionID, file: "↓ \(resolved.realURL.lastPathComponent)")
-        logHandler(.info, "FTP", "\(remoteAddress) 开始下载 \(resolved.virtualPath)")
+        logHandler(.info, "FTP", L10n.t("\(remoteAddress) 开始下载 \(resolved.virtualPath)", "\(remoteAddress) started downloading \(resolved.virtualPath)"))
 
         let chunkSize = 64 * 1024
         var totalTransferred: UInt64 = 0
@@ -765,10 +765,10 @@ private final class FTPSession {
             if isDisconnected() {
                 throw SocketError.disconnected
             }
-            logHandler(.info, "FTP", "\(remoteAddress) 下载完成 \(resolved.virtualPath) (\(ByteFormatting.formatBytes(totalTransferred)))")
+            logHandler(.info, "FTP", L10n.t("\(remoteAddress) 下载完成 \(resolved.virtualPath) (\(ByteFormatting.formatBytes(totalTransferred)))", "\(remoteAddress) finished downloading \(resolved.virtualPath) (\(ByteFormatting.formatBytes(totalTransferred)))"))
             return sendReply("226 Transfer complete.")
         } catch {
-            logHandler(.warning, "FTP", "\(remoteAddress) 下载中断 \(resolved.virtualPath)：\(error.localizedDescription)")
+            logHandler(.warning, "FTP", L10n.t("\(remoteAddress) 下载中断 \(resolved.virtualPath)：\(error.localizedDescription)", "\(remoteAddress) download interrupted \(resolved.virtualPath): \(error.localizedDescription)"))
             return sendReply("426 Transfer aborted.")
         }
     }
@@ -782,7 +782,7 @@ private final class FTPSession {
         }
         let exists = FileManager.default.fileExists(atPath: resolved.realURL.path)
         guard jail.canWrite(targetExists: exists) else {
-            logHandler(.warning, "FTP", "\(remoteAddress) 拒绝写入 \(resolved.virtualPath)（当前权限：\(jail.permission.shortName)）")
+            logHandler(.warning, "FTP", L10n.t("\(remoteAddress) 拒绝写入 \(resolved.virtualPath)（当前权限：\(jail.permission.shortName)）", "\(remoteAddress) write denied for \(resolved.virtualPath) (permission: \(jail.permission.shortName))"))
             return sendReply("550 Permission denied.")
         }
 
@@ -825,7 +825,7 @@ private final class FTPSession {
         }
 
         tracker.updateCurrentFile(id: sessionID, file: "↑ \(resolved.realURL.lastPathComponent)")
-        logHandler(.info, "FTP", "\(remoteAddress) 开始上传 \(resolved.virtualPath)")
+        logHandler(.info, "FTP", L10n.t("\(remoteAddress) 开始上传 \(resolved.virtualPath)", "\(remoteAddress) started uploading \(resolved.virtualPath)"))
 
         var buf = [UInt8](repeating: 0, count: 64 * 1024)
         var totalReceived: UInt64 = 0
@@ -834,7 +834,7 @@ private final class FTPSession {
                 let n = recv(dataFD, &buf, buf.count, 0)
                 if n < 0 {
                     if errno == EINTR { continue }
-                    logHandler(.warning, "FTP", "\(remoteAddress) 上传中断 \(resolved.virtualPath)")
+                    logHandler(.warning, "FTP", L10n.t("\(remoteAddress) 上传中断 \(resolved.virtualPath)", "\(remoteAddress) upload interrupted \(resolved.virtualPath)"))
                     return sendReply("426 Transfer aborted.")
                 }
                 if n == 0 { break }
@@ -842,7 +842,7 @@ private final class FTPSession {
                     self?.isDisconnected() ?? true
                 }
                 if isDisconnected() {
-                    logHandler(.warning, "FTP", "\(remoteAddress) 上传被强制中止 \(resolved.virtualPath)")
+                    logHandler(.warning, "FTP", L10n.t("\(remoteAddress) 上传被强制中止 \(resolved.virtualPath)", "\(remoteAddress) upload aborted \(resolved.virtualPath)"))
                     return sendReply("426 Transfer aborted.")
                 }
                 let chunk = Data(bytes: buf, count: n)
@@ -851,11 +851,11 @@ private final class FTPSession {
                 tracker.recordBytesReceived(id: sessionID, count: UInt64(n))
             }
         } catch {
-            logHandler(.error, "FTP", "\(remoteAddress) 写入磁盘失败 \(resolved.virtualPath)：\(error.localizedDescription)")
+            logHandler(.error, "FTP", L10n.t("\(remoteAddress) 写入磁盘失败 \(resolved.virtualPath)：\(error.localizedDescription)", "\(remoteAddress) disk write failed \(resolved.virtualPath): \(error.localizedDescription)"))
             return sendReply("451 Local file write error (disk full or I/O error).")
         }
 
-        logHandler(.info, "FTP", "\(remoteAddress) 上传完成 \(resolved.virtualPath) (\(ByteFormatting.formatBytes(totalReceived)))")
+        logHandler(.info, "FTP", L10n.t("\(remoteAddress) 上传完成 \(resolved.virtualPath) (\(ByteFormatting.formatBytes(totalReceived)))", "\(remoteAddress) finished uploading \(resolved.virtualPath) (\(ByteFormatting.formatBytes(totalReceived)))"))
         return sendReply("226 Transfer complete.")
     }
 
@@ -870,7 +870,7 @@ private final class FTPSession {
         }
         do {
             try FileManager.default.createDirectory(at: resolved.realURL, withIntermediateDirectories: false, attributes: nil)
-            logHandler(.info, "FTP", "\(remoteAddress) 新建目录 \(resolved.virtualPath)")
+            logHandler(.info, "FTP", L10n.t("\(remoteAddress) 新建目录 \(resolved.virtualPath)", "\(remoteAddress) created directory \(resolved.virtualPath)"))
             return sendReply("257 \"\(resolved.virtualPath)\" created.")
         } catch {
             return sendReply("550 Create directory failed.")
@@ -887,7 +887,7 @@ private final class FTPSession {
         }
         do {
             try jail.removeEmptyDirectoryOnly(at: resolved.realURL)
-            logHandler(.info, "FTP", "\(remoteAddress) 删除空目录 \(resolved.virtualPath)")
+            logHandler(.info, "FTP", L10n.t("\(remoteAddress) 删除空目录 \(resolved.virtualPath)", "\(remoteAddress) removed directory \(resolved.virtualPath)"))
             return sendReply("250 Directory removed.")
         } catch JailRemovalError.notEmpty {
             return sendReply("550 Directory not empty.")
@@ -906,7 +906,7 @@ private final class FTPSession {
         }
         do {
             try jail.removeFileOnly(at: resolved.realURL)
-            logHandler(.info, "FTP", "\(remoteAddress) 删除文件 \(resolved.virtualPath)")
+            logHandler(.info, "FTP", L10n.t("\(remoteAddress) 删除文件 \(resolved.virtualPath)", "\(remoteAddress) deleted file \(resolved.virtualPath)"))
             return sendReply("250 File deleted.")
         } catch JailRemovalError.isDirectory {
             return sendReply("550 Cannot delete directory with DELE; use RMD.")
@@ -938,7 +938,7 @@ private final class FTPSession {
         }
         do {
             try FileManager.default.moveItem(at: from.realURL, to: to.realURL)
-            logHandler(.info, "FTP", "\(remoteAddress) 重命名 \(from.virtualPath) -> \(to.virtualPath)")
+            logHandler(.info, "FTP", L10n.t("\(remoteAddress) 重命名 \(from.virtualPath) -> \(to.virtualPath)", "\(remoteAddress) renamed \(from.virtualPath) -> \(to.virtualPath)"))
             return sendReply("250 Rename successful.")
         } catch {
             return sendReply("550 Rename failed.")

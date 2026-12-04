@@ -10,21 +10,26 @@ public struct MenuBarPopoverView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let _ = viewModel.appLanguage
+        return VStack(alignment: .leading, spacing: 12) {
             // 顶部状态 + 启停按钮
             HStack {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 9, height: 9)
-                    Text(viewModel.status.isRunning ? "服务运行中" : (viewModel.status == .starting ? "启动中..." : "服务已停止"))
-                        .font(.system(size: 13, weight: .semibold))
+                    Text(
+                        viewModel.status.isRunning
+                            ? L10n.t("服务运行中", "Server Running")
+                            : (viewModel.status == .starting ? L10n.t("启动中...", "Starting...") : L10n.t("服务已停止", "Server Stopped"))
+                    )
+                    .font(.system(size: 13, weight: .semibold))
                 }
                 Spacer()
                 Button(action: {
                     viewModel.toggleServer()
                 }) {
-                    Text(viewModel.status.isRunning ? "停止" : "启动")
+                    Text(viewModel.status.isRunning ? L10n.t("停止", "Stop") : L10n.t("启动", "Start"))
                         .font(.system(size: 12, weight: .medium))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
@@ -41,7 +46,7 @@ public struct MenuBarPopoverView: View {
             // 实时指标
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("连接数")
+                    Text(L10n.t("连接数", "Clients"))
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                     Text("\(viewModel.snapshot.activeConnections.count)")
@@ -49,10 +54,10 @@ public struct MenuBarPopoverView: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("下载 ↑ \(ByteFormatting.formatSpeed(viewModel.snapshot.downloadSpeedBps))")
+                    Text("\(L10n.t("下载", "Down")) ↑ \(ByteFormatting.formatSpeed(viewModel.snapshot.downloadSpeedBps))")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.green)
-                    Text("上传 ↓ \(ByteFormatting.formatSpeed(viewModel.snapshot.uploadSpeedBps))")
+                    Text("\(L10n.t("上传", "Up")) ↓ \(ByteFormatting.formatSpeed(viewModel.snapshot.uploadSpeedBps))")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.purple)
                 }
@@ -61,7 +66,7 @@ public struct MenuBarPopoverView: View {
             // 目录与权限摘要
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
-                    Text("共享目录")
+                    Text(L10n.t("共享目录", "Shared Folder"))
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                     Spacer()
@@ -83,7 +88,7 @@ public struct MenuBarPopoverView: View {
             // 多网卡选择与一键复制
             VStack(alignment: .leading, spacing: 6) {
                 if viewModel.displayInterfaces.count > 1 {
-                    Picker("网卡", selection: $viewModel.selectedDisplayIP) {
+                    Picker(L10n.t("网卡", "Interface"), selection: $viewModel.selectedDisplayIP) {
                         ForEach(viewModel.displayInterfaces) { iface in
                             Text("\(iface.displayName) (\(iface.ipAddress))").tag(iface.ipAddress)
                         }
@@ -101,8 +106,8 @@ public struct MenuBarPopoverView: View {
                             .font(.system(size: 11, design: .monospaced))
                             .lineLimit(1)
                         Spacer()
-                        Button("复制") {
-                            viewModel.copyToClipboard(viewModel.ftpAddress(ip: ip), label: "FTP 地址")
+                        Button(L10n.t("复制", "Copy")) {
+                            viewModel.copyToClipboard(viewModel.ftpAddress(ip: ip), label: L10n.t("FTP 地址", "FTP URL"))
                         }
                         .font(.system(size: 11))
                     }
@@ -114,8 +119,8 @@ public struct MenuBarPopoverView: View {
                             .font(.system(size: 11, design: .monospaced))
                             .lineLimit(1)
                         Spacer()
-                        Button("复制") {
-                            viewModel.copyToClipboard(viewModel.sftpAddress(ip: ip), label: "SFTP 地址")
+                        Button(L10n.t("复制", "Copy")) {
+                            viewModel.copyToClipboard(viewModel.sftpAddress(ip: ip), label: L10n.t("SFTP 地址", "SFTP URL"))
                         }
                         .font(.system(size: 11))
                     }
@@ -131,17 +136,17 @@ public struct MenuBarPopoverView: View {
             Divider()
 
             HStack {
-                Button("打开主窗口") {
+                Button(L10n.t("打开主窗口", "Open Dashboard")) {
                     viewModel.onOpenMainWindow?()
                 }
                 Spacer()
-                Button("退出应用") {
+                Button(L10n.t("退出应用", "Quit")) {
                     viewModel.requestQuitApp()
                 }
             }
         }
         .padding(14)
-        .frame(width: 310)
+        .frame(width: 326)
     }
 
     private var statusColor: Color {

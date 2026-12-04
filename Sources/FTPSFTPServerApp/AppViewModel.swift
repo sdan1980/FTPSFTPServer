@@ -17,6 +17,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var logs: [LogEntry] = []
     @Published public var toastMessage: String? = nil
     @Published public var boundInterfaceOfflineWarning: String? = nil
+    @Published public var appLanguage: AppLanguage = L10n.preference
 
     // 端口文本绑定（避免输入过程中数字解析抖动）
     @Published public var ftpPortText: String
@@ -27,6 +28,7 @@ public final class AppViewModel: ObservableObject {
     public var onMenuBarNeedsUpdate: ((ServiceStatus, TrafficSnapshot) -> Void)?
     public var onOpenMainWindow: (() -> Void)?
     public var onBeforeModalAlert: (() -> Void)?
+    public var onLanguageChanged: (() -> Void)?
 
     private var metricsTimer: Timer?
     private var toastWorkItem: DispatchWorkItem?
@@ -118,6 +120,16 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
+    public func setLanguage(_ language: AppLanguage) {
+        L10n.setPreference(language)
+        appLanguage = language
+        // 重新刷新网卡显示名与单网卡离线告警，使当前展示内容立刻切换为目标语言
+        interfaces = NetworkInterfaceMonitor.enumerateInterfaces()
+        evaluateBoundInterfaceHealth()
+        onLanguageChanged?()
+        showToast(L10n.t("语言已切换为 \(language.menuDisplayName)", "Language switched to \(language.menuDisplayName)"))
+    }
+
     private func evaluateBoundInterfaceHealth() {
         guard status.isRunning,
               let activeBind = coordinator.currentActiveConfig()?.bindAddress,
@@ -127,9 +139,12 @@ public final class AppViewModel: ObservableObject {
         }
         let stillAlive = interfaces.contains { $0.ipAddress == activeBind }
         if !stillAlive {
-            let msg = "已绑定的单网卡地址 \(activeBind) 当前已离线或 IP 已变更，外部设备可能无法连入；请停止服务后重新选择网卡。"
+            let msg = L10n.t(
+                "已绑定的单网卡地址 \(activeBind) 当前已离线或 IP 已变更，外部设备可能无法连入；请停止服务后重新选择网卡。",
+                "Bound interface \(activeBind) is offline or its IP changed. External devices may not connect; stop the server and select another interface."
+            )
             if boundInterfaceOfflineWarning == nil {
-                coordinator.appendLog(.warning, source: "网络", message: msg)
+                coordinator.appendLog(.warning, source: L10n.t("网络", "Network"), message: msg)
             }
             boundInterfaceOfflineWarning = msg
         } else {
@@ -138,28 +153,32 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func handleSystemWake() {
-        coordinator.appendLog(.info, source: "系统", message: "检测到系统从休眠唤醒，正在刷新本机网卡与局域网广播状态")
+        coordinator.appendLog(
+            .info,
+            source: L10n.t("系统", "System"),
+            message: L10n.t("检测到系统从休眠唤醒，正在刷新本机网卡与局域网广播状态", "System woke from sleep; refreshing network interfaces and Bonjour broadcast")
+        )
         applyInterfaces(NetworkInterfaceMonitor.enumerateInterfaces())
         coordinator.republishBonjourIfRunning()
     }
 
     public func refreshInterfaces() {
         applyInterfaces(NetworkInterfaceMonitor.enumerateInterfaces())
-        showToast("已刷新本机网卡列表")
+        showToast(L10n.t("已刷新本机网卡列表", "Network interfaces refreshed"))
     }
 
     /// 根据当前绑定模式返回应展示接入地址的网卡列表
     public var displayInterfaces: [NetworkInterfaceInfo] {
         if config.bindAddress == "0.0.0.0" {
             if interfaces.isEmpty {
-                return [NetworkInterfaceInfo(bsdName: "lo0", displayName: "本机回环", ipAddress: "127.0.0.1")]
+                return [NetworkInterfaceInfo(bsdName: "lo0", displayName: L10n.t("本机回环", "Loopback"), ipAddress: "127.0.0.1")]
             }
             return interfaces
         } else {
             if let matched = interfaces.first(where: { $0.ipAddress == config.bindAddress }) {
                 return [matched]
             }
-            return [NetworkInterfaceInfo(bsdName: "custom", displayName: "指定地址", ipAddress: config.bindAddress)]
+            return [NetworkInterfaceInfo(bsdName: "custom", displayName: L10n.t("指定地址", "Custom Address"), ipAddress: config.bindAddress)]
         }
     }
 
@@ -185,7 +204,7 @@ public final class AppViewModel: ObservableObject {
     public func syncPortInputsToConfig() -> Bool {
         if config.enableFTP {
             guard let p = UInt16(ftpPortText.trimmingCharacters(in: .whitespaces)), p >= 1 else {
-                status = .error("FTP 端口无效，请输入 1-65535 之间的数字。")
+                status = .error(L10n.t("FTP 端口无效，请输入 1-65535 之间的数字。", "Invalid FTP port. Please enter a number between 1 and 65535."))
                 return false
             }
             config.ftpPort = p
@@ -198,7 +217,7 @@ public final class AppViewModel: ObservableObject {
         }
         if config.enableSFTP {
             guard let p = UInt16(sftpPortText.trimmingCharacters(in: .whitespaces)), p >= 1 else {
-                status = .error("SFTP 端口无效，请输入 1-65535 之间的数字。")
+                status = .error(L10n.t("SFTP 端口无效，请输入 1-65535 之间的数字。", "Invalid SFTP port. Please enter a number between 1 and 65535."))
                 return false
             }
             config.sftpPort = p
@@ -209,8 +228,8 @@ public final class AppViewModel: ObservableObject {
     public func chooseDirectory() {
         guard !isEditingLocked else { return }
         let panel = NSOpenPanel()
-        panel.title = "选择要共享的目录"
-        panel.prompt = "选择目录"
+        panel.title = L10n.t("选择要共享的目录", "Choose Shared Folder")
+        panel.prompt = L10n.t("选择目录", "Choose")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -237,7 +256,7 @@ public final class AppViewModel: ObservableObject {
         guard !isEditingLocked else { return }
         config.password = ServerConfig.generateRandomPassword(length: 8)
         ServerCoordinator.saveConfig(config)
-        showToast("已生成新随机密码")
+        showToast(L10n.t("已生成新随机密码", "Generated new random password"))
     }
 
     // MARK: - 常用目录预设 & 运行中实时限速
@@ -247,20 +266,21 @@ public final class AppViewModel: ObservableObject {
         config.rootDirectory = preset.path
         config.permission = preset.permission
         ServerCoordinator.saveConfig(config)
-        showToast("已切换预设：\(preset.name)")
+        showToast(L10n.t("已切换预设：\(preset.name)", "Applied preset: \(preset.name)"))
     }
 
     public func saveCurrentAsPreset() {
         let expanded = (config.rootDirectory as NSString).expandingTildeInPath
         let folderName = URL(fileURLWithPath: expanded).lastPathComponent
-        let label = "\(folderName.isEmpty ? "根目录" : folderName)（\(config.permission.shortName)）"
+        let baseName = folderName.isEmpty ? L10n.t("根目录", "Root") : folderName
+        let label = L10n.t("\(baseName)（\(config.permission.shortName)）", "\(baseName) (\(config.permission.shortName))")
         if let idx = presets.firstIndex(where: { $0.path == config.rootDirectory && $0.permission == config.permission }) {
             presets[idx].name = label
         } else {
             presets.append(DirectoryPreset(name: label, path: config.rootDirectory, permission: config.permission))
         }
         ServerCoordinator.savePresets(presets)
-        showToast("已保存常用预设：\(label)")
+        showToast(L10n.t("已保存常用预设：\(label)", "Saved preset: \(label)"))
     }
 
     public func removePreset(id: UUID) {
@@ -274,9 +294,9 @@ public final class AppViewModel: ObservableObject {
             uploadMBps: config.maxUploadSpeedMBps
         )
         ServerCoordinator.saveConfig(config)
-        let dText = config.maxDownloadSpeedMBps > 0 ? String(format: "%.0f MB/s", config.maxDownloadSpeedMBps) : "不限"
-        let uText = config.maxUploadSpeedMBps > 0 ? String(format: "%.0f MB/s", config.maxUploadSpeedMBps) : "不限"
-        showToast("限速已更新：下载 \(dText) / 上传 \(uText)")
+        let dText = config.maxDownloadSpeedMBps > 0 ? String(format: "%.0f MB/s", config.maxDownloadSpeedMBps) : L10n.t("不限", "Unlimited")
+        let uText = config.maxUploadSpeedMBps > 0 ? String(format: "%.0f MB/s", config.maxUploadSpeedMBps) : L10n.t("不限", "Unlimited")
+        showToast(L10n.t("限速已更新：下载 \(dText) / 上传 \(uText)", "Speed limits updated: Download \(dText) / Upload \(uText)"))
     }
 
     // MARK: - 启停与退出
@@ -297,10 +317,18 @@ public final class AppViewModel: ObservableObject {
             onBeforeModalAlert?()
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "当前仍有 \(active) 个活跃连接"
-            alert.informativeText = "停止服务器将立即中断所有正在进行的下载或上传任务，确定要停止吗？"
-            alert.addButton(withTitle: "强制停止")
-            alert.addButton(withTitle: "取消")
+            alert.messageText = L10n.plural(
+                active,
+                zh: "当前仍有 \(active) 个活跃连接",
+                enSingular: "1 Active Connection Remaining",
+                enPlural: "\(active) Active Connections Remaining"
+            )
+            alert.informativeText = L10n.t(
+                "停止服务器将立即中断所有正在进行的下载或上传任务，确定要停止吗？",
+                "Stopping the server will immediately interrupt all active downloads and uploads. Are you sure you want to stop?"
+            )
+            alert.addButton(withTitle: L10n.t("强制停止", "Force Stop"))
+            alert.addButton(withTitle: L10n.t("取消", "Cancel"))
             if alert.runModal() != .alertFirstButtonReturn {
                 return
             }
@@ -328,7 +356,7 @@ public final class AppViewModel: ObservableObject {
 
     public func kickConnection(id: UUID) {
         coordinator.tracker.disconnect(id: id)
-        showToast("已断开该设备连接")
+        showToast(L10n.t("已断开该设备连接", "Disconnected client"))
     }
 
     public func clearLogs() {
@@ -390,7 +418,7 @@ public final class AppViewModel: ObservableObject {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
-        showToast("已复制\(label)")
+        showToast(L10n.t("已复制\(label)", "Copied \(label)"))
     }
 
     public func showToast(_ message: String) {

@@ -55,8 +55,8 @@ public final class ServerCoordinator {
         let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first?.path
             ?? (NSHomeDirectory() + "/Desktop")
         return [
-            DirectoryPreset(name: "下载目录（只读）", path: downloads, permission: .readOnly),
-            DirectoryPreset(name: "桌面目录（只读）", path: desktop, permission: .readOnly)
+            DirectoryPreset(name: L10n.t("下载目录（只读）", "Downloads (Read-Only)"), path: downloads, permission: .readOnly),
+            DirectoryPreset(name: L10n.t("桌面目录（只读）", "Desktop (Read-Only)"), path: desktop, permission: .readOnly)
         ]
     }
 
@@ -120,7 +120,7 @@ public final class ServerCoordinator {
             let err = NSError(
                 domain: "ServerCoordinator",
                 code: 10,
-                userInfo: [NSLocalizedDescriptionKey: "请至少启用 FTP 或 SFTP 中的一项服务。"]
+                userInfo: [NSLocalizedDescriptionKey: L10n.t("请至少启用 FTP 或 SFTP 中的一项服务。", "Please enable at least one service (FTP or SFTP).")]
             )
             setStatus(.error(err.localizedDescription))
             completion?(.failure(err))
@@ -131,7 +131,7 @@ public final class ServerCoordinator {
             let err = NSError(
                 domain: "ServerCoordinator",
                 code: 11,
-                userInfo: [NSLocalizedDescriptionKey: "FTP 与 SFTP 端口不能相同（当前均为 \(config.ftpPort)）。"]
+                userInfo: [NSLocalizedDescriptionKey: L10n.t("FTP 与 SFTP 端口不能相同（当前均为 \(config.ftpPort)）。", "FTP and SFTP cannot use the same port (\(config.ftpPort)).")]
             )
             setStatus(.error(err.localizedDescription))
             completion?(.failure(err))
@@ -162,7 +162,14 @@ public final class ServerCoordinator {
                     bindRequests.append(PortBindRequest(host: config.bindAddress, port: config.sftpPort))
                 }
 
-                self.appendLog(.info, source: "系统", message: "正在准备启动服务，共享目录：\(jail.rootRealPath)，权限：\(config.permission.shortName)")
+                self.appendLog(
+                    .info,
+                    source: L10n.t("系统", "System"),
+                    message: L10n.t(
+                        "正在准备启动服务，共享目录：\(jail.rootRealPath)，权限：\(config.permission.shortName)",
+                        "Preparing to start server — shared directory: \(jail.rootRealPath), permission: \(config.permission.shortName)"
+                    )
+                )
                 boundFDs = try PrivilegedPortBinder.bindListeners(bindRequests)
 
                 // 严格校验生命周期代际：若绑定/授权期间用户已点击停止、退出或发起新一轮启动，立即释放全部 FD 退出
@@ -170,8 +177,12 @@ public final class ServerCoordinator {
                     for fd in boundFDs.values {
                         SocketHelpers.closeQuietly(fd)
                     }
-                    self.appendLog(.info, source: "系统", message: "启动操作已在中途取消，已自动释放端口句柄")
-                    completion?(.failure(SocketError.privilegedBindFailed("启动已取消")))
+                    self.appendLog(
+                        .info,
+                        source: L10n.t("系统", "System"),
+                        message: L10n.t("启动操作已在中途取消，已自动释放端口句柄", "Startup was cancelled; bound port sockets have been released")
+                    )
+                    completion?(.failure(SocketError.privilegedBindFailed(L10n.t("启动已取消", "Startup cancelled"))))
                     return
                 }
 
@@ -219,7 +230,7 @@ public final class ServerCoordinator {
                     for fd in boundFDs.values {
                         SocketHelpers.closeQuietly(fd)
                     }
-                    completion?(.failure(SocketError.privilegedBindFailed("启动已取消")))
+                    completion?(.failure(SocketError.privilegedBindFailed(L10n.t("启动已取消", "Startup cancelled"))))
                     return
                 }
                 self.ftpServer = newFTP
@@ -230,11 +241,25 @@ public final class ServerCoordinator {
 
                 if let ftp = newFTP {
                     ftp.start()
-                    self.appendLog(.info, source: "FTP", message: "FTP 服务已启动，监听 \(config.bindAddress):\(config.ftpPort)（被动端口 \(config.ftpPassivePortStart)-\(config.ftpPassivePortEnd)）")
+                    self.appendLog(
+                        .info,
+                        source: "FTP",
+                        message: L10n.t(
+                            "FTP 服务已启动，监听 \(config.bindAddress):\(config.ftpPort)（被动端口 \(config.ftpPassivePortStart)-\(config.ftpPassivePortEnd)）",
+                            "FTP server started, listening on \(config.bindAddress):\(config.ftpPort) (passive ports \(config.ftpPassivePortStart)-\(config.ftpPassivePortEnd))"
+                        )
+                    )
                 }
                 if let sftp = newSFTP {
                     sftp.start()
-                    self.appendLog(.info, source: "SFTP", message: "SFTP 服务已启动，监听 \(config.bindAddress):\(config.sftpPort)")
+                    self.appendLog(
+                        .info,
+                        source: "SFTP",
+                        message: L10n.t(
+                            "SFTP 服务已启动，监听 \(config.bindAddress):\(config.sftpPort)",
+                            "SFTP server started, listening on \(config.bindAddress):\(config.sftpPort)"
+                        )
+                    )
                 }
 
                 if config.preventSleep {
@@ -254,7 +279,11 @@ public final class ServerCoordinator {
                     SocketHelpers.closeQuietly(fd)
                 }
                 if self.isCurrentGeneration(myGen) {
-                    self.appendLog(.error, source: "系统", message: "服务启动失败：\(error.localizedDescription)")
+                    self.appendLog(
+                        .error,
+                        source: L10n.t("系统", "System"),
+                        message: L10n.t("服务启动失败：\(error.localizedDescription)", "Failed to start server: \(error.localizedDescription)")
+                    )
                     self.setStatus(.error(error.localizedDescription))
                 }
                 completion?(.failure(error))
@@ -294,7 +323,11 @@ public final class ServerCoordinator {
         sleepPreventer.stop()
 
         if wasRunning {
-            appendLog(.info, source: "系统", message: "所有文件服务已停止")
+            appendLog(
+                .info,
+                source: L10n.t("系统", "System"),
+                message: L10n.t("所有文件服务已停止", "All file servers stopped")
+            )
         }
         onStatusChanged?(.stopped)
     }

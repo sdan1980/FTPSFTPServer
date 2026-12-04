@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import CoreImage
+import ServerCore
 
 /// 原生二维码视图（P2-2：复用全局单例 CIContext + NSCache 缓存位图，避免 1Hz 界面刷新重复渲染）
 public struct QRCodeImageView: View {
@@ -28,7 +29,7 @@ public struct QRCodeImageView: View {
                 .background(Color.white)
                 .cornerRadius(8)
         } else {
-            Text("无法生成二维码")
+            Text(L10n.t("无法生成二维码", "Failed to generate QR code"))
                 .foregroundColor(.secondary)
                 .frame(width: size, height: size)
         }

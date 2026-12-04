@@ -105,7 +105,7 @@ public final class SFTPServer {
             if pr < 0 {
                 if errno == EINTR { continue }
                 if shouldStop() { break }
-                logHandler(.error, "SFTP", "监听 poll 异常 (errno=\(errno))，退出监听循环")
+                logHandler(.error, "SFTP", L10n.t("监听 poll 异常 (errno=\(errno))，退出监听循环", "Listener poll error (errno=\(errno)); exiting accept loop"))
                 break
             }
             if pr == 0 {
@@ -113,7 +113,7 @@ public final class SFTPServer {
             }
             if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
                 if !shouldStop() {
-                    logHandler(.warning, "SFTP", "监听 Socket 状态异常，停止接收新连接")
+                    logHandler(.warning, "SFTP", L10n.t("监听 Socket 状态异常，停止接收新连接", "Listener socket in abnormal state; stopping accept loop"))
                 }
                 break
             }
@@ -130,17 +130,17 @@ public final class SFTPServer {
                 if err == EINTR || err == ECONNABORTED || err == EAGAIN { continue }
                 if shouldStop() { break }
                 if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
-                    logHandler(.warning, "SFTP", "系统句柄或内存紧张 (errno=\(err))，暂缓接收新连接")
+                    logHandler(.warning, "SFTP", L10n.t("系统句柄或内存紧张 (errno=\(err))，暂缓接收新连接", "System descriptor or memory pressure (errno=\(err)); throttling accepts"))
                     Thread.sleep(forTimeInterval: 0.1)
                     continue
                 }
-                logHandler(.error, "SFTP", "accept 发生不可恢复错误 (errno=\(err))，退出监听")
+                logHandler(.error, "SFTP", L10n.t("accept 发生不可恢复错误 (errno=\(err))，退出监听", "Unrecoverable accept error (errno=\(err)); exiting listener"))
                 break
             }
 
             guard tryAcquireSessionSlot() else {
                 let peer = SocketHelpers.getPeerAddress(fd: clientFD)
-                logHandler(.warning, "SFTP", "并发连接已达上限(\(maxConnections))，拒绝来自 \(peer) 的连接")
+                logHandler(.warning, "SFTP", L10n.t("并发连接已达上限(\(maxConnections))，拒绝来自 \(peer) 的连接", "Connection limit reached (\(maxConnections)); rejected \(peer)"))
                 SocketHelpers.closeQuietly(clientFD)
                 continue
             }
@@ -330,13 +330,13 @@ private final class SFTPSession {
         ) { [weak self] in
             self?.forceDisconnect()
         }
-        logHandler(.info, "SFTP", "新连接来自 \(remoteAddress)")
+        logHandler(.info, "SFTP", L10n.t("新连接来自 \(remoteAddress)", "New connection from \(remoteAddress)"))
 
         defer {
             closeAllHandles()
             SocketHelpers.closeQuietly(fd)
             tracker.unregisterConnection(sessionIDTracker)
-            logHandler(.info, "SFTP", "连接已断开：\(remoteAddress)")
+            logHandler(.info, "SFTP", L10n.t("连接已断开：\(remoteAddress)", "Disconnected: \(remoteAddress)"))
         }
 
         do {
@@ -346,7 +346,7 @@ private final class SFTPSession {
         } catch SocketError.disconnected {
             // 客户端正常断开
         } catch {
-            logHandler(.warning, "SFTP", "\(remoteAddress) 会话结束：\(error.localizedDescription)")
+            logHandler(.warning, "SFTP", L10n.t("\(remoteAddress) 会话结束：\(error.localizedDescription)", "\(remoteAddress) session ended: \(error.localizedDescription)"))
         }
     }
 
@@ -379,7 +379,7 @@ private final class SFTPSession {
 
     private func exchangeVersionBanner() throws {
         guard let bannerData = (serverVersion + "\r\n").data(using: .utf8) else {
-            throw SSHProtocolError.invalidPacket("无法编码版本头")
+            throw SSHProtocolError.invalidPacket(L10n.t("无法编码版本头", "Failed to encode SSH version banner"))
         }
         try SocketHelpers.writeAll(fd: fd, data: bannerData)
 
@@ -392,7 +392,7 @@ private final class SFTPSession {
                 return
             }
         }
-        throw SSHProtocolError.invalidPacket("未收到有效 SSH 版本头")
+        throw SSHProtocolError.invalidPacket(L10n.t("未收到有效 SSH 版本头", "No valid SSH version banner received"))
     }
 
     private func sendPacket(_ payload: Data) throws {
@@ -436,13 +436,13 @@ private final class SFTPSession {
                     | (UInt32(lenBytes[2]) << 8)
                     | UInt32(lenBytes[3])
                 guard packetLen >= 5, packetLen <= 256 * 1024 else {
-                    throw SSHProtocolError.invalidPacket("明文包长度非法: \(packetLen)")
+                    throw SSHProtocolError.invalidPacket(L10n.t("明文包长度非法: \(packetLen)", "Invalid plaintext packet length: \(packetLen)"))
                 }
                 let body = try SocketHelpers.readExact(fd: fd, count: Int(packetLen))
                 let padLen = Int(body[0])
                 let payloadLen = Int(packetLen) - 1 - padLen
                 guard padLen >= 4, payloadLen >= 0 else {
-                    throw SSHProtocolError.invalidPacket("明文包 padding 非法: \(padLen)")
+                    throw SSHProtocolError.invalidPacket(L10n.t("明文包 padding 非法: \(padLen)", "Invalid plaintext packet padding: \(padLen)"))
                 }
                 payload = body.subdata(in: 1..<(1 + payloadLen))
             }
@@ -514,7 +514,7 @@ private final class SFTPSession {
         var r = SSHReader(clientKexInit)
         let msgType = try r.readByte()
         guard msgType == SSHMsg.kexInit else {
-            throw SSHProtocolError.invalidPacket("期望 KEXINIT，收到 \(msgType)")
+            throw SSHProtocolError.invalidPacket(L10n.t("期望 KEXINIT，收到 \(msgType)", "Expected KEXINIT, got \(msgType)"))
         }
         _ = try r.readBytes(16) // cookie
         let clientKexAlgs = try r.readNameList()
@@ -585,11 +585,11 @@ private final class SFTPSession {
         let kexInitReq = try readPacket()
         var kr = SSHReader(kexInitReq)
         guard try kr.readByte() == SSHMsg.kexECDHInit else {
-            throw SSHProtocolError.invalidPacket("期望 KEX_ECDH_INIT")
+            throw SSHProtocolError.invalidPacket(L10n.t("期望 KEX_ECDH_INIT", "Expected KEX_ECDH_INIT"))
         }
         let clientPubKeyBytes = try kr.readData()
         guard clientPubKeyBytes.count == 32 else {
-            throw SSHProtocolError.invalidPacket("Curve25519 客户端公钥长度无效")
+            throw SSHProtocolError.invalidPacket(L10n.t("Curve25519 客户端公钥长度无效", "Invalid Curve25519 client public key length"))
         }
 
         let clientPubKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: clientPubKeyBytes)
@@ -640,7 +640,7 @@ private final class SFTPSession {
         // 等待客户端 SSH_MSG_NEWKEYS (21)
         let newKeysPkt = try readPacket()
         guard newKeysPkt.first == SSHMsg.newKeys else {
-            throw SSHProtocolError.invalidPacket("期望 NEWKEYS")
+            throw SSHProtocolError.invalidPacket(L10n.t("期望 NEWKEYS", "Expected NEWKEYS"))
         }
 
         // 派生对称加密与 MAC 密钥
@@ -683,7 +683,7 @@ private final class SFTPSession {
                 w.writeString("ssh-userauth")
                 try sendPacket(w.data)
             } else {
-                throw SSHProtocolError.invalidPacket("不支持的服务请求: \(serviceName)")
+                throw SSHProtocolError.invalidPacket(L10n.t("不支持的服务请求: \(serviceName)", "Unsupported service request: \(serviceName)"))
             }
             return true
 
@@ -783,7 +783,7 @@ private final class SFTPSession {
             }
 
             guard sftpBuffer.count + chunk.count <= maxSFTPBufferBytes else {
-                throw SSHProtocolError.invalidPacket("SFTP 接收缓冲超过上限(\(maxSFTPBufferBytes) 字节)")
+                throw SSHProtocolError.invalidPacket(L10n.t("SFTP 接收缓冲超过上限(\(maxSFTPBufferBytes) 字节)", "SFTP receive buffer exceeded limit (\(maxSFTPBufferBytes) bytes)"))
             }
             sftpBuffer.append(chunk)
             try processSFTPBuffer()
@@ -848,9 +848,11 @@ private final class SFTPSession {
                     _ = try? r.readString()
                 }
                 authenticated = true
-                let displayUser = username.isEmpty ? "匿名 (免密)" : "\(username) (免密)"
+                let displayUser = username.isEmpty
+                    ? L10n.t("匿名 (免密)", "Anonymous (No Password)")
+                    : L10n.t("\(username) (免密)", "\(username) (No Password)")
                 tracker.updateUsername(id: sessionIDTracker, username: displayUser)
-                logHandler(.info, "SFTP", "\(remoteAddress) 免密登录成功（\(method)）")
+                logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 免密登录成功（\(method)）", "\(remoteAddress) logged in without password (\(method))"))
                 try sendPacket(Data([SSHMsg.userauthSuccess]))
                 return
             }
@@ -866,11 +868,11 @@ private final class SFTPSession {
                 && ConstantTime.equals(password, config.password) {
                 authenticated = true
                 tracker.updateUsername(id: sessionIDTracker, username: username)
-                logHandler(.info, "SFTP", "\(remoteAddress) 用户 \(username) 密码登录成功")
+                logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 用户 \(username) 密码登录成功", "\(remoteAddress) user \(username) logged in with password"))
                 try sendPacket(Data([SSHMsg.userauthSuccess]))
                 return
             }
-            logHandler(.warning, "SFTP", "\(remoteAddress) 用户 \(username) 密码认证失败")
+            logHandler(.warning, "SFTP", L10n.t("\(remoteAddress) 用户 \(username) 密码认证失败", "\(remoteAddress) user \(username) password authentication failed"))
             try recordAuthFailureAndReply(methods: allowedMethods)
             return
         }
@@ -925,12 +927,12 @@ private final class SFTPSession {
 
             if pubKey.isValidSignature(sigRaw, for: signedData.data) {
                 authenticated = true
-                tracker.updateUsername(id: sessionIDTracker, username: "\(username) (公钥)")
-                logHandler(.info, "SFTP", "\(remoteAddress) 用户 \(username) SSH 公钥登录成功")
+                tracker.updateUsername(id: sessionIDTracker, username: L10n.t("\(username) (公钥)", "\(username) (Public Key)"))
+                logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 用户 \(username) SSH 公钥登录成功", "\(remoteAddress) user \(username) logged in with SSH public key"))
                 try sendPacket(Data([SSHMsg.userauthSuccess]))
                 return
             }
-            logHandler(.warning, "SFTP", "\(remoteAddress) 用户 \(username) SSH 公钥签名验证失败")
+            logHandler(.warning, "SFTP", L10n.t("\(remoteAddress) 用户 \(username) SSH 公钥签名验证失败", "\(remoteAddress) user \(username) SSH public key signature verification failed"))
             try recordAuthFailureAndReply(methods: allowedMethods)
             return
         }
@@ -942,7 +944,7 @@ private final class SFTPSession {
         authFailureCount += 1
         Thread.sleep(forTimeInterval: 0.3)
         if authFailureCount >= maxAuthFailures {
-            logHandler(.warning, "SFTP", "\(remoteAddress) 连续认证失败 \(authFailureCount) 次，强制断开连接")
+            logHandler(.warning, "SFTP", L10n.t("\(remoteAddress) 连续认证失败 \(authFailureCount) 次，强制断开连接", "\(remoteAddress) failed authentication \(authFailureCount) times in a row; disconnecting"))
             throw SSHProtocolError.authFailed
         }
         try sendUserauthFailure(methods: methods)
@@ -984,7 +986,7 @@ private final class SFTPSession {
                     _ = try r.readUInt32()
                     let incoming = try r.readData()
                     guard sftpBuffer.count + incoming.count <= maxSFTPBufferBytes else {
-                        throw SSHProtocolError.invalidPacket("等待窗口期间 SFTP 接收缓冲超限")
+                        throw SSHProtocolError.invalidPacket(L10n.t("等待窗口期间 SFTP 接收缓冲超限", "SFTP receive buffer limit exceeded while waiting for window"))
                     }
                     sftpBuffer.append(incoming)
                 } else if msgType == SSHMsg.channelClose || msgType == SSHMsg.channelEOF {
@@ -1018,7 +1020,7 @@ private final class SFTPSession {
             let b3 = UInt32(sftpBuffer[sftpBuffer.startIndex + 3])
             let pktLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
             guard pktLen > 0, pktLen <= 4 * 1024 * 1024 else {
-                throw SSHProtocolError.invalidPacket("SFTP 包长度异常: \(pktLen)")
+                throw SSHProtocolError.invalidPacket(L10n.t("SFTP 包长度异常: \(pktLen)", "Invalid SFTP packet length: \(pktLen)"))
             }
             if sftpBuffer.count < 4 + pktLen {
                 return
@@ -1231,7 +1233,7 @@ private final class SFTPSession {
             if let removed = openHandles.removeValue(forKey: handleKey) {
                 if case .file(let fh, _, let vpath, let writable, _) = removed {
                     try? fh.close()
-                    logHandler(.info, "SFTP", "\(remoteAddress) 关闭文件 \(vpath) (\(writable ? "写入" : "读取"))")
+                    logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 关闭文件 \(vpath) (\(writable ? "写入" : "读取"))", "\(remoteAddress) closed file \(vpath) (\(writable ? "write" : "read"))"))
                 }
                 if openHandles.isEmpty {
                     tracker.updateCurrentFile(id: sessionIDTracker, file: nil)
@@ -1251,7 +1253,7 @@ private final class SFTPSession {
             }
             do {
                 try FileManager.default.createDirectory(at: resolved.realURL, withIntermediateDirectories: false, attributes: nil)
-                logHandler(.info, "SFTP", "\(remoteAddress) 新建目录 \(resolved.virtualPath)")
+                logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 新建目录 \(resolved.virtualPath)", "\(remoteAddress) created directory \(resolved.virtualPath)"))
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.ok, msg: "OK")
             } catch {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Create directory failed")
@@ -1269,7 +1271,7 @@ private final class SFTPSession {
             }
             do {
                 try jail.removeFileOnly(at: resolved.realURL)
-                logHandler(.info, "SFTP", "\(remoteAddress) 删除文件 \(resolved.virtualPath)")
+                logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 删除文件 \(resolved.virtualPath)", "\(remoteAddress) deleted file \(resolved.virtualPath)"))
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.ok, msg: "OK")
             } catch JailRemovalError.notFound {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.noSuchFile, msg: "No such file")
@@ -1289,7 +1291,7 @@ private final class SFTPSession {
             }
             do {
                 try jail.removeEmptyDirectoryOnly(at: resolved.realURL)
-                logHandler(.info, "SFTP", "\(remoteAddress) 删除空目录 \(resolved.virtualPath)")
+                logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 删除空目录 \(resolved.virtualPath)", "\(remoteAddress) removed directory \(resolved.virtualPath)"))
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.ok, msg: "OK")
             } catch JailRemovalError.notFound {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.noSuchFile, msg: "No such directory")
@@ -1312,7 +1314,7 @@ private final class SFTPSession {
             }
             do {
                 try FileManager.default.moveItem(at: from.realURL, to: to.realURL)
-                logHandler(.info, "SFTP", "\(remoteAddress) 重命名 \(from.virtualPath) -> \(to.virtualPath)")
+                logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 重命名 \(from.virtualPath) -> \(to.virtualPath)", "\(remoteAddress) renamed \(from.virtualPath) -> \(to.virtualPath)"))
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.ok, msg: "OK")
             } catch {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Rename failed")
@@ -1346,7 +1348,7 @@ private final class SFTPSession {
 
         if wantsWrite {
             guard jail.canWrite(targetExists: exists) else {
-                logHandler(.warning, "SFTP", "\(remoteAddress) 拒绝写入 \(resolved.virtualPath)（当前权限：\(jail.permission.shortName)）")
+                logHandler(.warning, "SFTP", L10n.t("\(remoteAddress) 拒绝写入 \(resolved.virtualPath)（当前权限：\(jail.permission.shortName)）", "\(remoteAddress) write denied for \(resolved.virtualPath) (permission: \(jail.permission.shortName))"))
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.permissionDenied, msg: "Permission denied")
                 return
             }
@@ -1377,7 +1379,7 @@ private final class SFTPSession {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Too many open handles")
                 return
             }
-            logHandler(.info, "SFTP", "\(remoteAddress) 打开写入 \(resolved.virtualPath)")
+            logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 打开写入 \(resolved.virtualPath)", "\(remoteAddress) opened for writing \(resolved.virtualPath)"))
             var w = SSHWriter()
             w.writeByte(SFTPPacketType.handle)
             w.writeUInt32(requestID)
@@ -1398,7 +1400,7 @@ private final class SFTPSession {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Too many open handles")
                 return
             }
-            logHandler(.info, "SFTP", "\(remoteAddress) 打开读取 \(resolved.virtualPath)")
+            logHandler(.info, "SFTP", L10n.t("\(remoteAddress) 打开读取 \(resolved.virtualPath)", "\(remoteAddress) opened for reading \(resolved.virtualPath)"))
             var w = SSHWriter()
             w.writeByte(SFTPPacketType.handle)
             w.writeUInt32(requestID)

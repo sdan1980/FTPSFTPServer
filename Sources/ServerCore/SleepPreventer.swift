@@ -13,7 +13,8 @@ public final class SleepPreventer {
         stop()
     }
 
-    public func start(reason: String = "FTP/SFTP 文件服务正在运行") {
+    public func start(reason: String? = nil) {
+        let actualReason = reason ?? L10n.t("FTP/SFTP 文件服务正在运行", "FTP/SFTP file server is running")
         lock.lock()
         defer { lock.unlock() }
         guard !isActive else { return }
@@ -22,7 +23,7 @@ public final class SleepPreventer {
         let result = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            reason as CFString,
+            actualReason as CFString,
             &id
         )
         if result == kIOReturnSuccess {

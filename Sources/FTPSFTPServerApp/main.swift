@@ -73,6 +73,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.popover?.performClose(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
+        viewModel.onLanguageChanged = { [weak self] in
+            self?.setupMainMenu()
+        }
 
         // P1-3: 监听系统休眠唤醒与关机通知（关机时不弹确认框阻塞系统关机）
         let wsCenter = NSWorkspace.shared.notificationCenter
@@ -109,10 +112,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "当前仍有 \(active) 个设备正在连接"
-            alert.informativeText = "退出应用将停止所有 FTP / SFTP 服务并中断正在传输的文件，确定要退出吗？"
-            alert.addButton(withTitle: "停止并退出")
-            alert.addButton(withTitle: "取消")
+            alert.messageText = L10n.plural(
+                active,
+                zh: "当前仍有 \(active) 个设备正在连接",
+                enSingular: "1 Device Still Connected",
+                enPlural: "\(active) Devices Still Connected"
+            )
+            alert.informativeText = L10n.t(
+                "退出应用将停止所有 FTP / SFTP 服务并中断正在传输的文件，确定要退出吗？",
+                "Quitting will stop all FTP / SFTP services and interrupt active file transfers. Are you sure you want to quit?"
+            )
+            alert.addButton(withTitle: L10n.t("停止并退出", "Stop & Quit"))
+            alert.addButton(withTitle: L10n.t("取消", "Cancel"))
             if alert.runModal() != .alertFirstButtonReturn {
                 return .terminateCancel
             }
@@ -232,21 +243,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "打开主窗口", action: #selector(menuOpenMainWindow), keyEquivalent: "0")
+        appMenu.addItem(withTitle: L10n.t("打开主窗口", "Open Main Window"), action: #selector(menuOpenMainWindow), keyEquivalent: "0")
+
+        // 语言切换子菜单
+        let langMenuItem = NSMenuItem(title: L10n.t("语言 / Language", "Language / 语言"), action: nil, keyEquivalent: "")
+        let langSubmenu = NSMenu(title: L10n.t("语言", "Language"))
+        for lang in AppLanguage.allCases {
+            let item = NSMenuItem(title: lang.menuDisplayName, action: #selector(menuSelectLanguage(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = lang.rawValue
+            item.state = (viewModel.appLanguage == lang) ? .on : .off
+            langSubmenu.addItem(item)
+        }
+        langMenuItem.submenu = langSubmenu
+        appMenu.addItem(langMenuItem)
+
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "退出 FTP & SFTP Server", action: #selector(menuQuitApp), keyEquivalent: "q")
+        appMenu.addItem(withTitle: L10n.t("退出 FTP & SFTP Server", "Quit FTP & SFTP Server"), action: #selector(menuQuitApp), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
-        let editMenu = NSMenu(title: "编辑")
-        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editMenu = NSMenu(title: L10n.t("编辑", "Edit"))
+        editMenu.addItem(withTitle: L10n.t("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L10n.t("拷贝", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L10n.t("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L10n.t("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func menuSelectLanguage(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let lang = AppLanguage(rawValue: raw) else { return }
+        viewModel.setLanguage(lang)
     }
 
     @objc private func menuOpenMainWindow() {

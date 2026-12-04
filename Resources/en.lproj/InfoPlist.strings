@@ -1,0 +1,3 @@
+"CFBundleName" = "FTP & SFTP Server";
+"CFBundleDisplayName" = "FTP & SFTP Server";
+"NSLocalNetworkUsageDescription" = "Used to provide FTP / SFTP file sharing and Bonjour service discovery on your local network.";

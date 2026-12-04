@@ -530,5 +530,49 @@ do {
     expect(sampleLine.contains("hello.txt") && dt < 0.8, String(format: "[P2-1] 线程局部 DateFormatter 缓存 1000 次列表格式化耗时 %.3fs", dt))
 }
 
+print("\n=== 10. 多语言引擎测试：系统语言解析、实时热切换与单复数 ===")
+do {
+    let originalPref = L10n.preference
+    defer { L10n.setPreference(originalPref, persist: false) }
+
+    expect(
+        L10n.resolveEffectiveLanguage(for: .system, preferredLanguages: ["zh-Hans-CN", "en-US"]) == .zhHans,
+        "[i18n] 跟随系统：zh-Hans-CN 解析为简体中文"
+    )
+    expect(
+        L10n.resolveEffectiveLanguage(for: .system, preferredLanguages: ["en-US", "zh-Hans-CN"]) == .en,
+        "[i18n] 跟随系统：en-US 解析为英文"
+    )
+    expect(
+        L10n.resolveEffectiveLanguage(for: .system, preferredLanguages: ["ja-JP"]) == .en,
+        "[i18n] 跟随系统：其他系统语言优雅回退至英文"
+    )
+    expect(
+        L10n.resolveEffectiveLanguage(for: .zhHans, preferredLanguages: ["en-US"]) == .zhHans
+            && L10n.resolveEffectiveLanguage(for: .en, preferredLanguages: ["zh-Hans-CN"]) == .en,
+        "[i18n] 手动覆盖系统语言生效"
+    )
+
+    L10n.setPreference(.en, persist: false)
+    expect(
+        AccessPermission.readOnly.shortName == "Read-Only"
+            && ServiceStatus.running.displayText == "Running"
+            && (SocketError.disconnected.errorDescription == "Connection closed")
+            && (JailRemovalError.notEmpty.errorDescription == "Directory is not empty")
+            && L10n.plural(1, zh: "1 条", enSingular: "1 entry", enPlural: "1 entries") == "1 entry"
+            && L10n.plural(3, zh: "3 条", enSingular: "3 entry", enPlural: "3 entries") == "3 entries",
+        "[i18n] 切换至 English 后全部核心枚举、错误文案与单复数实时生效"
+    )
+
+    L10n.setPreference(.zhHans, persist: false)
+    expect(
+        AccessPermission.readOnly.shortName == "只读"
+            && ServiceStatus.running.displayText == "运行中"
+            && (SocketError.disconnected.errorDescription == "连接已断开")
+            && (JailRemovalError.notEmpty.errorDescription == "目录非空，禁止直接删除"),
+        "[i18n] 切换回简体中文后全部核心枚举与错误文案实时生效"
+    )
+}
+
 print("\n=== 测试结果汇总：通过 \(passed) 项，失败 \(failed) 项 ===")
 exit(failed == 0 ? 0 : 1)

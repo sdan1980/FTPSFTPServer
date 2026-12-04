@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="FTPSFTPServer"
 DISPLAY_NAME="FTP & SFTP Server"
-VERSION="1.2.0"
+VERSION="1.3.0"
 ARCH="$(uname -m)"
 
 cd "$ROOT_DIR"

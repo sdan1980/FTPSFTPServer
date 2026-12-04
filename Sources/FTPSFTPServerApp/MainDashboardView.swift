@@ -22,14 +22,15 @@ public struct MainDashboardView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
+        let _ = viewModel.appLanguage
+        return VStack(spacing: 0) {
             headerBar
             Divider()
             statusMetricsStrip
             Divider()
             contentTabs
         }
-        .frame(minWidth: 820, minHeight: 620)
+        .frame(minWidth: 860, minHeight: 620)
         .overlay(toastOverlay, alignment: .bottom)
         .sheet(item: $qrTarget) { target in
             qrSheet(target)
@@ -39,7 +40,7 @@ public struct MainDashboardView: View {
     // MARK: - 顶部控制栏
 
     private var headerBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(statusColor)
@@ -62,12 +63,39 @@ public struct MainDashboardView: View {
                     .frame(width: 20, height: 20)
             }
 
+            Menu {
+                ForEach(AppLanguage.allCases) { lang in
+                    Button(action: {
+                        viewModel.setLanguage(lang)
+                    }) {
+                        Text(viewModel.appLanguage == lang ? "✓ \(lang.menuDisplayName)" : lang.menuDisplayName)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "globe")
+                    Text(viewModel.appLanguage.shortBadge)
+                        .font(.system(size: 12))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(NSColor.controlBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
+                )
+                .cornerRadius(6)
+            }
+            .menuStyle(BorderlessButtonMenuStyle())
+            .fixedSize()
+            .help(L10n.t("切换界面语言", "Switch language"))
+
             Button(action: {
                 viewModel.toggleServer()
             }) {
                 HStack(spacing: 5) {
                     Image(systemName: viewModel.status.isRunning ? "stop.fill" : "play.fill")
-                    Text(viewModel.status.isRunning ? "停止服务器" : "启动服务器")
+                    Text(viewModel.status.isRunning ? L10n.t("停止服务器", "Stop Server") : L10n.t("启动服务器", "Start Server"))
                         .fontWeight(.medium)
                 }
                 .padding(.horizontal, 14)
@@ -84,7 +112,7 @@ public struct MainDashboardView: View {
             }) {
                 HStack(spacing: 4) {
                     Image(systemName: "power")
-                    Text("退出")
+                    Text(L10n.t("退出", "Quit"))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -124,37 +152,38 @@ public struct MainDashboardView: View {
                 metricCard(
                     icon: "person.2.fill",
                     iconColor: .blue,
-                    title: "当前连接",
+                    title: L10n.t("当前连接", "Active Clients"),
                     value: "\(viewModel.snapshot.activeConnections.count)",
-                    subValue: viewModel.status.isRunning ? "监听中" : "未启动"
+                    subValue: viewModel.status.isRunning ? L10n.t("监听中", "Listening") : L10n.t("未启动", "Stopped")
                 )
                 metricCard(
                     icon: "arrow.up.circle.fill",
                     iconColor: .green,
-                    title: "设备下载速率",
+                    title: L10n.t("设备下载速率", "Download Speed"),
                     value: ByteFormatting.formatSpeed(viewModel.snapshot.downloadSpeedBps),
-                    subValue: "累计 \(ByteFormatting.formatBytes(viewModel.snapshot.totalDownloadedBytes))"
+                    subValue: L10n.t("累计 \(ByteFormatting.formatBytes(viewModel.snapshot.totalDownloadedBytes))", "Total \(ByteFormatting.formatBytes(viewModel.snapshot.totalDownloadedBytes))")
                 )
                 metricCard(
                     icon: "arrow.down.circle.fill",
                     iconColor: .purple,
-                    title: "设备上传速率",
+                    title: L10n.t("设备上传速率", "Upload Speed"),
                     value: ByteFormatting.formatSpeed(viewModel.snapshot.uploadSpeedBps),
-                    subValue: "累计 \(ByteFormatting.formatBytes(viewModel.snapshot.totalUploadedBytes))"
+                    subValue: L10n.t("累计 \(ByteFormatting.formatBytes(viewModel.snapshot.totalUploadedBytes))", "Total \(ByteFormatting.formatBytes(viewModel.snapshot.totalUploadedBytes))")
                 )
                 metricCard(
                     icon: "folder.fill",
                     iconColor: .orange,
-                    title: "权限模式",
+                    title: L10n.t("权限模式", "Permission"),
                     value: viewModel.config.permission.shortName,
-                    subValue: viewModel.config.preventSleep ? "已启用防休眠" : "允许系统休眠"
+                    subValue: viewModel.config.preventSleep ? L10n.t("已启用防休眠", "Sleep prevented") : L10n.t("允许系统休眠", "Sleep allowed")
                 )
             }
 
             if viewModel.status.isRunning {
                 SpeedChartView(
                     downloadSamples: viewModel.downloadHistory,
-                    uploadSamples: viewModel.uploadHistory
+                    uploadSamples: viewModel.uploadHistory,
+                    language: L10n.effectiveLanguage
                 )
             }
         }
@@ -196,9 +225,9 @@ public struct MainDashboardView: View {
     private var contentTabs: some View {
         VStack(spacing: 0) {
             Picker("", selection: $selectedTab) {
-                Text("服务配置与接入").tag(0)
-                Text("活跃连接 (\(viewModel.snapshot.activeConnections.count))").tag(1)
-                Text("运行日志 (\(viewModel.logs.count))").tag(2)
+                Text(L10n.t("服务配置与接入", "Configuration & Access")).tag(0)
+                Text(L10n.t("活跃连接 (\(viewModel.snapshot.activeConnections.count))", "Active Clients (\(viewModel.snapshot.activeConnections.count))")).tag(1)
+                Text(L10n.t("运行日志 (\(viewModel.logs.count))", "Logs (\(viewModel.logs.count))")).tag(2)
             }
             .pickerStyle(SegmentedPickerStyle())
             .padding(.horizontal, 18)
@@ -224,25 +253,25 @@ public struct MainDashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 // 1. 共享目录与权限
-                sectionBox(title: "共享目录与读写权限", icon: "folder.badge.gearshape") {
+                sectionBox(title: L10n.t("共享目录与读写权限", "Shared Folder & Permissions"), icon: "folder.badge.gearshape") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
-                            TextField("共享目录路径", text: $viewModel.config.rootDirectory)
+                            TextField(L10n.t("共享目录路径", "Shared folder path"), text: $viewModel.config.rootDirectory)
                                 .textFieldStyle(RoundedBorderTextFieldStyle())
                                 .disabled(viewModel.isEditingLocked)
 
-                            Button("选择目录…") {
+                            Button(L10n.t("选择目录…", "Browse…")) {
                                 viewModel.chooseDirectory()
                             }
                             .disabled(viewModel.isEditingLocked)
 
-                            Button("访达打开") {
+                            Button(L10n.t("访达打开", "Reveal in Finder")) {
                                 viewModel.openSharedDirectoryInFinder()
                             }
                         }
 
                         HStack(spacing: 10) {
-                            Text("访问权限：")
+                            Text(L10n.t("访问权限：", "Access:"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
                             Picker("", selection: $viewModel.config.permission) {
@@ -253,7 +282,7 @@ public struct MainDashboardView: View {
                             .labelsHidden()
                             .disabled(viewModel.isEditingLocked)
 
-                            Button("存为预设") {
+                            Button(L10n.t("存为预设", "Save Preset")) {
                                 viewModel.saveCurrentAsPreset()
                             }
                             .disabled(viewModel.isEditingLocked)
@@ -262,7 +291,7 @@ public struct MainDashboardView: View {
                         if !viewModel.presets.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
-                                    Text("常用预设：")
+                                    Text(L10n.t("常用预设：", "Presets:"))
                                         .font(.system(size: 11))
                                         .foregroundColor(.secondary)
                                     ForEach(viewModel.presets) { preset in
@@ -303,14 +332,14 @@ public struct MainDashboardView: View {
                 }
 
                 // 2. 协议与端口配置
-                sectionBox(title: "协议与端口设置", icon: "network") {
+                sectionBox(title: L10n.t("协议与端口设置", "Protocols & Ports"), icon: "network") {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 14) {
-                            Toggle("启用 FTP", isOn: $viewModel.config.enableFTP)
-                                .frame(width: 95, alignment: .leading)
+                        HStack(spacing: 12) {
+                            Toggle(L10n.t("启用 FTP", "Enable FTP"), isOn: $viewModel.config.enableFTP)
+                                .frame(width: 110, alignment: .leading)
                                 .disabled(viewModel.isEditingLocked)
 
-                            Text("端口")
+                            Text(L10n.t("端口", "Port"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
                             TextField("21", text: $viewModel.ftpPortText)
@@ -318,7 +347,7 @@ public struct MainDashboardView: View {
                                 .frame(width: 66)
                                 .disabled(viewModel.isEditingLocked || !viewModel.config.enableFTP)
 
-                            Text("被动端口段")
+                            Text(L10n.t("被动端口段", "Passive Ports"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
                             TextField("50000", text: $viewModel.pasvStartText)
@@ -334,16 +363,16 @@ public struct MainDashboardView: View {
 
                             Spacer()
 
-                            Toggle("允许匿名登录", isOn: $viewModel.config.ftpAllowAnonymous)
+                            Toggle(L10n.t("允许匿名登录", "Allow Anonymous"), isOn: $viewModel.config.ftpAllowAnonymous)
                                 .disabled(viewModel.isEditingLocked || !viewModel.config.enableFTP)
                         }
 
-                        HStack(spacing: 14) {
-                            Toggle("启用 SFTP", isOn: $viewModel.config.enableSFTP)
-                                .frame(width: 95, alignment: .leading)
+                        HStack(spacing: 12) {
+                            Toggle(L10n.t("启用 SFTP", "Enable SFTP"), isOn: $viewModel.config.enableSFTP)
+                                .frame(width: 110, alignment: .leading)
                                 .disabled(viewModel.isEditingLocked)
 
-                            Text("端口")
+                            Text(L10n.t("端口", "Port"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
                             TextField("22", text: $viewModel.sftpPortText)
@@ -351,13 +380,13 @@ public struct MainDashboardView: View {
                                 .frame(width: 66)
                                 .disabled(viewModel.isEditingLocked || !viewModel.config.enableSFTP)
 
-                            Text("（SSHv2 Curve25519 + Ed25519 + AES-GCM/CTR）")
+                            Text(L10n.t("（SSHv2 Curve25519 + Ed25519 + AES-GCM/CTR）", "(SSHv2 Curve25519 + Ed25519 + AES-GCM/CTR)"))
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
 
                             Spacer()
 
-                            Toggle("允许免密登录", isOn: $viewModel.config.sftpAllowAnonymous)
+                            Toggle(L10n.t("允许免密登录", "Allow No-Password"), isOn: $viewModel.config.sftpAllowAnonymous)
                                 .disabled(viewModel.isEditingLocked || !viewModel.config.enableSFTP)
                         }
 
@@ -367,9 +396,14 @@ public struct MainDashboardView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundColor(.red)
-                                Text("安全提醒：当前已开启匿名/免密登录且目录允许写入（\(viewModel.config.permission.shortName)），同网段任意设备均可免密写入。如仅需分发文件，建议将权限切换为「只读」。")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.red)
+                                Text(
+                                    L10n.t(
+                                        "安全提醒：当前已开启匿名/免密登录且目录允许写入（\(viewModel.config.permission.shortName)），同网段任意设备均可免密写入。如仅需分发文件，建议将权限切换为「只读」。",
+                                        "Security Notice: Anonymous/no-password access is enabled with write permission (\(viewModel.config.permission.shortName)). Any device on your LAN can write files. Switch to Read-Only if you only need to share files."
+                                    )
+                                )
+                                .font(.system(size: 11))
+                                .foregroundColor(.red)
                             }
                             .padding(8)
                             .background(Color.red.opacity(0.08))
@@ -380,9 +414,14 @@ public struct MainDashboardView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "lock.shield")
                                     .foregroundColor(.orange)
-                                Text("当前包含 1024 以下默认端口，启动时将弹出一次系统管理员授权确认；文件服务本身仍以普通用户权限运行。改为 2121 / 2222 等高位端口可免授权直接启动。")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
+                                Text(
+                                    L10n.t(
+                                        "当前包含 1024 以下默认端口，启动时将弹出一次系统管理员授权确认；文件服务本身仍以普通用户权限运行。改为 2121 / 2222 等高位端口可免授权直接启动。",
+                                        "Ports below 1024 require a one-time macOS administrator prompt on startup; the file server itself still runs as your standard user. Switch to ports like 2121 / 2222 to start without elevation."
+                                    )
+                                )
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
                             }
                             .padding(8)
                             .background(Color.orange.opacity(0.08))
@@ -392,64 +431,68 @@ public struct MainDashboardView: View {
                 }
 
                 // 3. 认证与运行选项
-                sectionBox(title: "账号安全与系统选项", icon: "key.fill") {
+                sectionBox(title: L10n.t("账号安全与系统选项", "Authentication & Options"), icon: "key.fill") {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 12) {
-                            Text("用户名")
+                        HStack(spacing: 10) {
+                            Text(L10n.t("用户名", "Username"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
                             TextField("share", text: $viewModel.config.username)
                                 .textFieldStyle(RoundedBorderTextFieldStyle())
-                                .frame(width: 140)
+                                .frame(width: 130)
                                 .disabled(viewModel.isEditingLocked)
 
-                            Text("密码")
+                            Text(L10n.t("密码", "Password"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
 
                             Group {
                                 if showPassword {
-                                    TextField("密码", text: $viewModel.config.password)
+                                    TextField(L10n.t("密码", "Password"), text: $viewModel.config.password)
                                 } else {
-                                    SecureField("密码", text: $viewModel.config.password)
+                                    SecureField(L10n.t("密码", "Password"), text: $viewModel.config.password)
                                 }
                             }
                             .textFieldStyle(RoundedBorderTextFieldStyle())
-                            .frame(width: 160)
+                            .frame(width: 150)
                             .disabled(viewModel.isEditingLocked)
 
-                            Button(showPassword ? "隐藏" : "显示") {
+                            Button(showPassword ? L10n.t("隐藏", "Hide") : L10n.t("显示", "Show")) {
                                 showPassword.toggle()
                             }
-                            Button("随机生成") {
+                            Button(L10n.t("随机生成", "Random")) {
                                 viewModel.regeneratePassword()
                             }
                             .disabled(viewModel.isEditingLocked)
 
-                            Button("复制账密") {
-                                viewModel.copyToClipboard(
+                            Button(L10n.t("复制账密", "Copy Credentials")) {
+                                let credsText = L10n.t(
                                     "用户名: \(viewModel.config.username)\n密码: \(viewModel.config.password)",
-                                    label: "用户名与密码"
+                                    "Username: \(viewModel.config.username)\nPassword: \(viewModel.config.password)"
+                                )
+                                viewModel.copyToClipboard(
+                                    credsText,
+                                    label: L10n.t("用户名与密码", "credentials")
                                 )
                             }
 
                             Spacer()
                         }
 
-                        HStack(spacing: 20) {
-                            Toggle("服务运行时阻止系统休眠", isOn: $viewModel.config.preventSleep)
+                        HStack(spacing: 18) {
+                            Toggle(L10n.t("服务运行时阻止系统休眠", "Prevent sleep while running"), isOn: $viewModel.config.preventSleep)
                                 .disabled(viewModel.isEditingLocked)
-                            Toggle("启用 Bonjour 局域网广播", isOn: $viewModel.config.enableBonjour)
+                            Toggle(L10n.t("启用 Bonjour 局域网广播", "Enable Bonjour discovery"), isOn: $viewModel.config.enableBonjour)
                                 .disabled(viewModel.isEditingLocked)
                             Spacer()
-                            Button(showPublicKeys ? "收起 SFTP 公钥" : "配置 SFTP 公钥 (可选)") {
+                            Button(showPublicKeys ? L10n.t("收起 SFTP 公钥", "Hide SSH Keys") : L10n.t("配置 SFTP 公钥 (可选)", "SSH Public Keys (Optional)")) {
                                 showPublicKeys.toggle()
                             }
                         }
 
                         // 实时限速控制（运行中也可随时热调整）
                         HStack(spacing: 12) {
-                            Text("下载限速")
+                            Text(L10n.t("下载限速", "Download Limit"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
                             Picker("", selection: Binding(
@@ -459,7 +502,7 @@ public struct MainDashboardView: View {
                                     viewModel.applyLiveSpeedLimits()
                                 }
                             )) {
-                                Text("不限速").tag(0.0)
+                                Text(L10n.t("不限速", "Unlimited")).tag(0.0)
                                 Text("1 MB/s").tag(1.0)
                                 Text("5 MB/s").tag(5.0)
                                 Text("10 MB/s").tag(10.0)
@@ -468,9 +511,9 @@ public struct MainDashboardView: View {
                                 Text("100 MB/s").tag(100.0)
                             }
                             .labelsHidden()
-                            .frame(width: 110)
+                            .frame(width: 118)
 
-                            Text("上传限速")
+                            Text(L10n.t("上传限速", "Upload Limit"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
                             Picker("", selection: Binding(
@@ -480,7 +523,7 @@ public struct MainDashboardView: View {
                                     viewModel.applyLiveSpeedLimits()
                                 }
                             )) {
-                                Text("不限速").tag(0.0)
+                                Text(L10n.t("不限速", "Unlimited")).tag(0.0)
                                 Text("1 MB/s").tag(1.0)
                                 Text("5 MB/s").tag(5.0)
                                 Text("10 MB/s").tag(10.0)
@@ -489,9 +532,9 @@ public struct MainDashboardView: View {
                                 Text("100 MB/s").tag(100.0)
                             }
                             .labelsHidden()
-                            .frame(width: 110)
+                            .frame(width: 118)
 
-                            Text("（支持运行中实时调整，FTP / SFTP 统一生效）")
+                            Text(L10n.t("（支持运行中实时调整，FTP / SFTP 统一生效）", "(Applies live to both FTP & SFTP)"))
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                             Spacer()
@@ -499,7 +542,7 @@ public struct MainDashboardView: View {
 
                         if showPublicKeys {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("授权 SSH 公钥（每行一条 OpenSSH ssh-ed25519 公钥）：")
+                                Text(L10n.t("授权 SSH 公钥（每行一条 OpenSSH ssh-ed25519 公钥）：", "Authorized SSH Public Keys (one OpenSSH ssh-ed25519 key per line):"))
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)
                                 TextEditor(text: $viewModel.config.authorizedPublicKeys)
@@ -516,21 +559,21 @@ public struct MainDashboardView: View {
                 }
 
                 // 4. 多网卡监听与连接地址
-                sectionBox(title: "多网卡监听与设备接入地址", icon: "wifi") {
+                sectionBox(title: L10n.t("多网卡监听与设备接入地址", "Network Interfaces & Connection URLs"), icon: "wifi") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
-                            Text("监听网卡：")
+                            Text(L10n.t("监听网卡：", "Listen on:"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
 
                             Picker("", selection: $viewModel.config.bindAddress) {
-                                Text("全部网卡（0.0.0.0 — 自动列出全部接入地址）").tag("0.0.0.0")
+                                Text(L10n.t("全部网卡（0.0.0.0 — 自动列出全部接入地址）", "All Interfaces (0.0.0.0 — List All Addresses)")).tag("0.0.0.0")
                                 ForEach(viewModel.interfaces) { iface in
                                     Text(iface.label).tag(iface.ipAddress)
                                 }
                                 if viewModel.config.bindAddress != "0.0.0.0"
                                     && !viewModel.interfaces.contains(where: { $0.ipAddress == viewModel.config.bindAddress }) {
-                                    Text("离线网卡 — \(viewModel.config.bindAddress)").tag(viewModel.config.bindAddress)
+                                    Text(L10n.t("离线网卡 — \(viewModel.config.bindAddress)", "Offline Interface — \(viewModel.config.bindAddress)")).tag(viewModel.config.bindAddress)
                                 }
                             }
                             .labelsHidden()
@@ -539,7 +582,7 @@ public struct MainDashboardView: View {
                             Button(action: { viewModel.refreshInterfaces() }) {
                                 Image(systemName: "arrow.clockwise")
                             }
-                            .help("刷新本机活跃网卡")
+                            .help(L10n.t("刷新本机活跃网卡", "Refresh active network interfaces"))
                         }
 
                         if let offlineWarn = viewModel.boundInterfaceOfflineWarning {
@@ -593,12 +636,12 @@ public struct MainDashboardView: View {
                     Text(addr)
                         .font(.system(size: 12, design: .monospaced))
                     Spacer()
-                    Button("复制地址") {
-                        viewModel.copyToClipboard(addr, label: "FTP 地址")
+                    Button(L10n.t("复制地址", "Copy URL")) {
+                        viewModel.copyToClipboard(addr, label: L10n.t("FTP 地址", "FTP URL"))
                     }
-                    Button("二维码") {
+                    Button(L10n.t("二维码", "QR Code")) {
                         qrTarget = QRPopoverTarget(
-                            title: "FTP 扫码接入（\(iface.displayName)）",
+                            title: L10n.t("FTP 扫码接入（\(iface.displayName)）", "FTP QR Code (\(iface.displayName))"),
                             displayURL: addr,
                             payload: viewModel.qrPayload(ip: iface.ipAddress, proto: .ftp)
                         )
@@ -620,15 +663,15 @@ public struct MainDashboardView: View {
                     Text(addr)
                         .font(.system(size: 12, design: .monospaced))
                     Spacer()
-                    Button("复制命令") {
-                        viewModel.copyToClipboard(cli, label: "SFTP 命令")
+                    Button(L10n.t("复制命令", "Copy CLI")) {
+                        viewModel.copyToClipboard(cli, label: L10n.t("SFTP 命令", "SFTP command"))
                     }
-                    Button("复制地址") {
-                        viewModel.copyToClipboard(addr, label: "SFTP 地址")
+                    Button(L10n.t("复制地址", "Copy URL")) {
+                        viewModel.copyToClipboard(addr, label: L10n.t("SFTP 地址", "SFTP URL"))
                     }
-                    Button("二维码") {
+                    Button(L10n.t("二维码", "QR Code")) {
                         qrTarget = QRPopoverTarget(
-                            title: "SFTP 扫码接入（\(iface.displayName)）",
+                            title: L10n.t("SFTP 扫码接入（\(iface.displayName)）", "SFTP QR Code (\(iface.displayName))"),
                             displayURL: addr,
                             payload: viewModel.qrPayload(ip: iface.ipAddress, proto: .sftp)
                         )
@@ -655,10 +698,10 @@ public struct MainDashboardView: View {
                     Image(systemName: "cable.connector.horizontal")
                         .font(.system(size: 32))
                         .foregroundColor(.secondary)
-                    Text(viewModel.status.isRunning ? "暂无设备接入" : "服务器尚未启动")
+                    Text(viewModel.status.isRunning ? L10n.t("暂无设备接入", "No Connected Clients") : L10n.t("服务器尚未启动", "Server Not Running"))
                         .font(.system(size: 14, weight: .medium))
                         .foregroundColor(.secondary)
-                    Text("设备连入后，这里将实时显示来源 IP、当前传输文件和流量统计。")
+                    Text(L10n.t("设备连入后，这里将实时显示来源 IP、当前传输文件和流量统计。", "Connected clients, active file transfers, and traffic stats will appear here in real time."))
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                     Spacer()
@@ -681,17 +724,17 @@ public struct MainDashboardView: View {
                                     HStack(spacing: 8) {
                                         Text(conn.remoteAddress)
                                             .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                        Text("用户：\(conn.username)")
+                                        Text(L10n.t("用户：\(conn.username)", "User: \(conn.username)"))
                                             .font(.system(size: 11))
                                             .foregroundColor(.secondary)
                                     }
                                     if let file = conn.currentFile {
-                                        Text("正在传输：\(file)")
+                                        Text(L10n.t("正在传输：\(file)", "Transferring: \(file)"))
                                             .font(.system(size: 11))
                                             .foregroundColor(.accentColor)
                                             .lineLimit(1)
                                     } else {
-                                        Text("空闲已连接")
+                                        Text(L10n.t("空闲已连接", "Connected (Idle)"))
                                             .font(.system(size: 11))
                                             .foregroundColor(.secondary)
                                     }
@@ -700,14 +743,14 @@ public struct MainDashboardView: View {
                                 Spacer()
 
                                 VStack(alignment: .trailing, spacing: 2) {
-                                    Text("下载 \(ByteFormatting.formatBytes(conn.bytesSent))")
+                                    Text(L10n.t("下载 \(ByteFormatting.formatBytes(conn.bytesSent))", "Down \(ByteFormatting.formatBytes(conn.bytesSent))"))
                                         .font(.system(size: 11, design: .monospaced))
-                                    Text("上传 \(ByteFormatting.formatBytes(conn.bytesReceived))")
+                                    Text(L10n.t("上传 \(ByteFormatting.formatBytes(conn.bytesReceived))", "Up \(ByteFormatting.formatBytes(conn.bytesReceived))"))
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundColor(.secondary)
                                 }
 
-                                Button("断开") {
+                                Button(L10n.t("断开", "Disconnect")) {
                                     viewModel.kickConnection(id: conn.id)
                                 }
                             }
@@ -727,15 +770,22 @@ public struct MainDashboardView: View {
     private var logsTab: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("共 \(viewModel.logs.count) 条记录（最多保留最近 500 条）")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+                Text(
+                    L10n.plural(
+                        viewModel.logs.count,
+                        zh: "共 \(viewModel.logs.count) 条记录（最多保留最近 500 条）",
+                        enSingular: "1 entry (keeps latest 500)",
+                        enPlural: "\(viewModel.logs.count) entries (keeps latest 500)"
+                    )
+                )
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
                 Spacer()
-                Button("复制全部") {
+                Button(L10n.t("复制全部", "Copy All")) {
                     let all = viewModel.logs.map { formatLogLine($0) }.joined(separator: "\n")
-                    viewModel.copyToClipboard(all, label: "全部日志")
+                    viewModel.copyToClipboard(all, label: L10n.t("全部日志", "all logs"))
                 }
-                Button("清空日志") {
+                Button(L10n.t("清空日志", "Clear Logs")) {
                     viewModel.clearLogs()
                 }
             }
@@ -755,7 +805,7 @@ public struct MainDashboardView: View {
                             Text("[\(entry.source)]")
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundColor(logColor(entry.level))
-                                .frame(width: 52, alignment: .leading)
+                                .frame(width: 74, alignment: .leading)
                             Text(entry.message)
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(entry.level == .error ? .red : .primary)
@@ -818,14 +868,14 @@ public struct MainDashboardView: View {
             Text(target.displayURL)
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundColor(.secondary)
-            Text("二维码已包含当前账号密码，便于手机/平板客户端扫码直连。")
+            Text(L10n.t("二维码已包含当前账号密码，便于手机/平板客户端扫码直连。", "This QR code includes your current credentials for quick mobile/tablet connection."))
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
             HStack(spacing: 12) {
-                Button("复制含密链接") {
-                    viewModel.copyToClipboard(target.payload, label: "含密连接地址")
+                Button(L10n.t("复制含密链接", "Copy URL with Credentials")) {
+                    viewModel.copyToClipboard(target.payload, label: L10n.t("含密连接地址", "URL with credentials"))
                 }
-                Button("关闭") {
+                Button(L10n.t("关闭", "Close")) {
                     qrTarget = nil
                 }
             }

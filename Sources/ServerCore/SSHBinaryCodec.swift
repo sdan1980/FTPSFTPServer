@@ -133,7 +133,7 @@ public struct SSHReader {
     public mutating func readData() throws -> Data {
         let len = Int(try readUInt32())
         guard len >= 0, len <= 16 * 1024 * 1024 else {
-            throw SSHProtocolError.invalidPacket("数据长度异常: \(len)")
+            throw SSHProtocolError.invalidPacket(L10n.t("数据长度异常: \(len)", "Invalid data length: \(len)"))
         }
         return try readBytes(len)
     }
@@ -159,11 +159,11 @@ public enum SSHProtocolError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .truncatedPacket: return "SSH 数据包不完整"
-        case .invalidPacket(let msg): return "无效的 SSH 数据包：\(msg)"
-        case .unsupportedAlgorithm(let msg): return "无法协商兼容的 SSH 算法：\(msg)"
-        case .cryptoError(let msg): return "SSH 加解密错误：\(msg)"
-        case .authFailed: return "SSH 认证失败"
+        case .truncatedPacket: return L10n.t("SSH 数据包不完整", "Incomplete SSH packet")
+        case .invalidPacket(let msg): return L10n.t("无效的 SSH 数据包：\(msg)", "Invalid SSH packet: \(msg)")
+        case .unsupportedAlgorithm(let msg): return L10n.t("无法协商兼容的 SSH 算法：\(msg)", "Unable to negotiate compatible SSH algorithm: \(msg)")
+        case .cryptoError(let msg): return L10n.t("SSH 加解密错误：\(msg)", "SSH crypto error: \(msg)")
+        case .authFailed: return L10n.t("SSH 认证失败", "SSH authentication failed")
         }
     }
 }
@@ -196,7 +196,12 @@ public enum SSHHostKeyStore {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
             try writePrivateKeySecurely(newKey.rawRepresentation, to: keyURL)
         } catch {
-            logWarning?("无法持久化保存 SSH 主机密钥（\(keyURL.path)）：\(error.localizedDescription)。下次重启将重新生成主机指纹。")
+            logWarning?(
+                L10n.t(
+                    "无法持久化保存 SSH 主机密钥（\(keyURL.path)）：\(error.localizedDescription)。下次重启将重新生成主机指纹。",
+                    "Unable to persist SSH host key (\(keyURL.path)): \(error.localizedDescription). A new host fingerprint will be generated on next launch."
+                )
+            )
         }
         return newKey
     }
@@ -345,7 +350,7 @@ public final class SSHCipherState {
                 }
             }
             guard status == kCCSuccess, let created = ref else {
-                throw SSHProtocolError.cryptoError("初始化 AES-CTR 失败: \(status)")
+                throw SSHProtocolError.cryptoError(L10n.t("初始化 AES-CTR 失败: \(status)", "Failed to initialize AES-CTR: \(status)"))
             }
             self.ctrCryptor = created
         }
@@ -370,7 +375,7 @@ public final class SSHCipherState {
 
     private func ctrUpdate(_ input: Data) throws -> Data {
         guard let ref = ctrCryptor else {
-            throw SSHProtocolError.cryptoError("AES-CTR 未初始化")
+            throw SSHProtocolError.cryptoError(L10n.t("AES-CTR 未初始化", "AES-CTR not initialized"))
         }
         var output = Data(count: input.count)
         var moved: Int = 0
@@ -380,7 +385,7 @@ public final class SSHCipherState {
             }
         }
         guard status == kCCSuccess, moved == input.count else {
-            throw SSHProtocolError.cryptoError("AES-CTR 处理失败: \(status)")
+            throw SSHProtocolError.cryptoError(L10n.t("AES-CTR 处理失败: \(status)", "AES-CTR processing failed: \(status)"))
         }
         return output
     }
@@ -469,7 +474,7 @@ public final class SSHCipherState {
                 | (UInt32(lengthBytes[2]) << 8)
                 | UInt32(lengthBytes[3])
             guard packetLen >= 16, packetLen <= 512 * 1024, (packetLen % 16) == 0 else {
-                throw SSHProtocolError.invalidPacket("GCM 数据包长度或对齐非法: \(packetLen)")
+                throw SSHProtocolError.invalidPacket(L10n.t("GCM 数据包长度或对齐非法: \(packetLen)", "Invalid GCM packet length or alignment: \(packetLen)"))
             }
             let ciphertext = try SocketHelpers.readExact(fd: fd, count: Int(packetLen))
             let tag = try SocketHelpers.readExact(fd: fd, count: 16)
@@ -482,7 +487,7 @@ public final class SSHCipherState {
             let padLen = Int(plaintext[0])
             let payloadLen = Int(packetLen) - 1 - padLen
             guard padLen >= 4, payloadLen >= 0 else {
-                throw SSHProtocolError.invalidPacket("GCM padding 长度非法: \(padLen)")
+                throw SSHProtocolError.invalidPacket(L10n.t("GCM padding 长度非法: \(padLen)", "Invalid GCM padding length: \(padLen)"))
             }
             return plaintext.subdata(in: 1..<(1 + payloadLen))
         } else {
@@ -493,11 +498,11 @@ public final class SSHCipherState {
                 | (UInt32(firstBlock[2]) << 8)
                 | UInt32(firstBlock[3])
             guard packetLen >= 12, packetLen <= 512 * 1024, ((4 + packetLen) % 16) == 0 else {
-                throw SSHProtocolError.invalidPacket("CTR 数据包长度或对齐非法: \(packetLen)")
+                throw SSHProtocolError.invalidPacket(L10n.t("CTR 数据包长度或对齐非法: \(packetLen)", "Invalid CTR packet length or alignment: \(packetLen)"))
             }
             let remainingEncLen = Int(4 + packetLen) - 16
             guard remainingEncLen >= 0 else {
-                throw SSHProtocolError.invalidPacket("CTR 块长度异常")
+                throw SSHProtocolError.invalidPacket(L10n.t("CTR 块长度异常", "Invalid CTR block length"))
             }
             let remainingDec = remainingEncLen > 0
                 ? try ctrUpdate(try SocketHelpers.readExact(fd: fd, count: remainingEncLen))
@@ -511,13 +516,13 @@ public final class SSHCipherState {
             let receivedMAC = try SocketHelpers.readExact(fd: fd, count: macLen)
             let expectedMAC = computeMAC(seq: seq, unencryptedPacket: unencrypted)
             guard receivedMAC == expectedMAC else {
-                throw SSHProtocolError.cryptoError("HMAC 校验失败")
+                throw SSHProtocolError.cryptoError(L10n.t("HMAC 校验失败", "HMAC verification failed"))
             }
 
             let padLen = Int(unencrypted[4])
             let payloadLen = Int(packetLen) - 1 - padLen
             guard padLen >= 4, payloadLen >= 0 else {
-                throw SSHProtocolError.invalidPacket("CTR padding 长度非法: \(padLen)")
+                throw SSHProtocolError.invalidPacket(L10n.t("CTR padding 长度非法: \(padLen)", "Invalid CTR padding length: \(padLen)"))
             }
             return unencrypted.subdata(in: 5..<(5 + payloadLen))
         }

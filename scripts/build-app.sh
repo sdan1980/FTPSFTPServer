@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="FTPSFTPServer"
 DISPLAY_NAME_XML="FTP &amp; SFTP Server"
 BUNDLE_ID="com.github.ftpsftpserver"
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 cd "$ROOT_DIR"
 
@@ -25,6 +25,13 @@ if [ ! -f "$ICON_ICNS" ]; then
     rm -f "$ROOT_DIR/.build/generate-icon"
 fi
 cp "$ICON_ICNS" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+
+# 复制多语言本地化资源（*.lproj/InfoPlist.strings）
+for lproj in "$ROOT_DIR"/Resources/*.lproj; do
+    if [ -d "$lproj" ]; then
+        cp -R "$lproj" "$APP_BUNDLE/Contents/Resources/"
+    fi
+done
 
 ARCH="$(uname -m)"
 TARGET="${ARCH}-apple-macosx11.0"
@@ -75,7 +82,12 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
     <key>CFBundleIdentifier</key>
@@ -93,7 +105,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
@@ -101,7 +113,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>用于在局域网内提供 FTP / SFTP 文件共享与 Bonjour 服务发现。</string>
+    <string>Used to provide FTP / SFTP file sharing and Bonjour service discovery on your local network.</string>
 </dict>
 </plist>
 EOF

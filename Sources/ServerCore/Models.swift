@@ -10,19 +10,19 @@ public enum AccessPermission: String, Codable, CaseIterable, Identifiable {
     public var displayName: String {
         switch self {
         case .readOnly:
-            return "只读（仅允许下载）"
+            return L10n.t("只读（仅允许下载）", "Read-Only (Download Only)")
         case .uploadOnly:
-            return "仅上传（可下载与新建，禁止覆盖/删除）"
+            return L10n.t("仅上传（可下载与新建，禁止覆盖/删除）", "Upload-Only (Download & Create, No Overwrite/Delete)")
         case .readWrite:
-            return "完全读写（下载/上传/重命名/删除）"
+            return L10n.t("完全读写（下载/上传/重命名/删除）", "Read & Write (Download / Upload / Rename / Delete)")
         }
     }
 
     public var shortName: String {
         switch self {
-        case .readOnly: return "只读"
-        case .uploadOnly: return "仅上传"
-        case .readWrite: return "完全读写"
+        case .readOnly: return L10n.t("只读", "Read-Only")
+        case .uploadOnly: return L10n.t("仅上传", "Upload-Only")
+        case .readWrite: return L10n.t("完全读写", "Read & Write")
         }
     }
 }
@@ -206,7 +206,7 @@ public struct ActiveConnectionInfo: Identifiable, Equatable {
         id: UUID = UUID(),
         protocolType: ServerProtocol,
         remoteAddress: String,
-        username: String = "未登录",
+        username: String = L10n.t("未登录", "Not logged in"),
         connectedAt: Date = Date(),
         currentFile: String? = nil,
         bytesSent: UInt64 = 0,
@@ -276,10 +276,10 @@ public enum ServiceStatus: Equatable {
 
     public var displayText: String {
         switch self {
-        case .stopped: return "已停止"
-        case .starting: return "启动中..."
-        case .running: return "运行中"
-        case .error(let msg): return "启动失败：\(msg)"
+        case .stopped: return L10n.t("已停止", "Stopped")
+        case .starting: return L10n.t("启动中...", "Starting...")
+        case .running: return L10n.t("运行中", "Running")
+        case .error(let msg): return L10n.t("启动失败：\(msg)", "Start failed: \(msg)")
         }
     }
 }

@@ -13,22 +13,34 @@ public enum SocketError: LocalizedError {
         case .bindFailed(let port, let err):
             if err == EADDRINUSE {
                 if port == 22 {
-                    return "端口 22 已被占用（通常是系统「远程登录/SSH」正在使用）。请关闭系统远程登录，或改用其他端口（如 2222）。"
+                    return L10n.t(
+                        "端口 22 已被占用（通常是系统「远程登录/SSH」正在使用）。请关闭系统远程登录，或改用其他端口（如 2222）。",
+                        "Port 22 is already in use (usually by macOS Remote Login / SSH). Disable Remote Login in System Settings, or use another port such as 2222."
+                    )
                 }
-                return "端口 \(port) 已被其他程序占用，请更换端口后重试。"
+                return L10n.t(
+                    "端口 \(port) 已被其他程序占用，请更换端口后重试。",
+                    "Port \(port) is already in use by another process. Please choose a different port and try again."
+                )
             }
             if err == EACCES {
-                return "绑定端口 \(port) 权限不足（需要管理员授权或改用 1024 以上端口）。"
+                return L10n.t(
+                    "绑定端口 \(port) 权限不足（需要管理员授权或改用 1024 以上端口）。",
+                    "Insufficient privileges to bind port \(port). Administrator authorization is required, or use a port above 1024."
+                )
             }
-            return "绑定端口 \(port) 失败：\(String(cString: strerror(err))) (errno=\(err))"
+            return L10n.t(
+                "绑定端口 \(port) 失败：\(String(cString: strerror(err))) (errno=\(err))",
+                "Failed to bind port \(port): \(String(cString: strerror(err))) (errno=\(err))"
+            )
         case .privilegedBindFailed(let msg):
             return msg
         case .disconnected:
-            return "连接已断开"
+            return L10n.t("连接已断开", "Connection closed")
         case .timeout:
-            return "网络读取超时"
+            return L10n.t("网络读取超时", "Network read timed out")
         case .invalidAddress(let addr):
-            return "无效的绑定地址：\(addr)"
+            return L10n.t("无效的绑定地址：\(addr)", "Invalid bind address: \(addr)")
         }
     }
 }
@@ -142,10 +154,10 @@ public enum SocketHelpers {
                 getpeername(fd, saPtr, &len)
             }
         }
-        guard res == 0 else { return "未知" }
+        guard res == 0 else { return L10n.t("未知", "Unknown") }
         var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
         guard inet_ntop(AF_INET, &addr.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
-            return "未知"
+            return L10n.t("未知", "Unknown")
         }
         let ip = String(cString: buf)
         let port = UInt16(bigEndian: addr.sin_port)

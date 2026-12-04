@@ -5,10 +5,12 @@ import ServerCore
 public struct SpeedChartView: View {
     public let downloadSamples: [Double]
     public let uploadSamples: [Double]
+    public let language: AppLanguage
 
-    public init(downloadSamples: [Double], uploadSamples: [Double]) {
+    public init(downloadSamples: [Double], uploadSamples: [Double], language: AppLanguage = L10n.effectiveLanguage) {
         self.downloadSamples = downloadSamples
         self.uploadSamples = uploadSamples
+        self.language = language
     }
 
     public var body: some View {
@@ -20,19 +22,19 @@ public struct SpeedChartView: View {
 
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 12) {
-                Text("近 60 秒实时速率")
+                Text(L10n.t("近 60 秒实时速率", "Real-Time Speed (60s)"))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundColor(.secondary)
                 HStack(spacing: 4) {
                     Circle().fill(Color.green).frame(width: 6, height: 6)
-                    Text("下载").font(.system(size: 10)).foregroundColor(.secondary)
+                    Text(L10n.t("下载", "Download")).font(.system(size: 10)).foregroundColor(.secondary)
                 }
                 HStack(spacing: 4) {
                     Circle().fill(Color.purple).frame(width: 6, height: 6)
-                    Text("上传").font(.system(size: 10)).foregroundColor(.secondary)
+                    Text(L10n.t("上传", "Upload")).font(.system(size: 10)).foregroundColor(.secondary)
                 }
                 Spacer()
-                Text("峰值 \(ByteFormatting.formatSpeed(peak))")
+                Text(L10n.t("峰值 \(ByteFormatting.formatSpeed(peak))", "Peak \(ByteFormatting.formatSpeed(peak))"))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.secondary)
             }

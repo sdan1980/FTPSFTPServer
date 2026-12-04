@@ -16,11 +16,11 @@ public enum JailRemovalError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .isDirectory: return "目标是目录，不能作为文件删除"
-        case .notDirectory: return "目标不是目录"
-        case .notEmpty: return "目录非空，禁止直接删除"
-        case .notFound: return "目标不存在"
-        case .permissionDenied: return "权限不足"
+        case .isDirectory: return L10n.t("目标是目录，不能作为文件删除", "Target is a directory and cannot be removed as a file")
+        case .notDirectory: return L10n.t("目标不是目录", "Target is not a directory")
+        case .notEmpty: return L10n.t("目录非空，禁止直接删除", "Directory is not empty")
+        case .notFound: return L10n.t("目标不存在", "Target does not exist")
+        case .permissionDenied: return L10n.t("权限不足", "Permission denied")
         case .systemError(let err): return String(cString: strerror(err))
         }
     }
@@ -39,7 +39,7 @@ public final class FileSystemJail {
             throw NSError(
                 domain: "FileSystemJail",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "共享目录不存在或不是文件夹：\(rootDirectory)"]
+                userInfo: [NSLocalizedDescriptionKey: L10n.t("共享目录不存在或不是文件夹：\(rootDirectory)", "Shared directory does not exist or is not a folder: \(rootDirectory)")]
             )
         }
         let resolved = rawURL.resolvingSymlinksInPath().standardizedFileURL

@@ -117,16 +117,16 @@ public final class NetworkInterfaceMonitor {
 
     private static func fallbackDisplayName(for bsdName: String) -> String {
         if bsdName.hasPrefix("utun") || bsdName.hasPrefix("ipsec") || bsdName.hasPrefix("ppp") {
-            return "VPN 隧道"
+            return L10n.t("VPN 隧道", "VPN Tunnel")
         }
         if bsdName.hasPrefix("bridge") {
-            return "桥接网络"
+            return L10n.t("桥接网络", "Bridge Network")
         }
         if bsdName.hasPrefix("feth") || bsdName.hasPrefix("vmenet") {
-            return "虚拟网卡"
+            return L10n.t("虚拟网卡", "Virtual Interface")
         }
         if bsdName.hasPrefix("en") {
-            return "局域网网卡"
+            return L10n.t("局域网网卡", "LAN Interface")
         }
         return bsdName
     }

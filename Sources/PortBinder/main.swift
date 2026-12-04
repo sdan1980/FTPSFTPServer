@@ -61,7 +61,7 @@ private func bindTCPListener(host: String, port: UInt16) -> (fd: Int32, errnoVal
 private func connectUnixSocket(path: String) -> Int32 {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     if fd < 0 {
-        fail("无法创建 Unix Socket: errno=\(errno)")
+        fail("Failed to create Unix socket: errno=\(errno)")
     }
 
     var addr = sockaddr_un()
@@ -70,7 +70,7 @@ private func connectUnixSocket(path: String) -> Int32 {
     let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
     if pathBytes.count >= maxLen {
         close(fd)
-        fail("Unix Socket 路径过长")
+        fail("Unix socket path too long")
     }
     withUnsafeMutableBytes(of: &addr.sun_path) { buf in
         buf.initializeMemory(as: UInt8.self, repeating: 0)
@@ -87,7 +87,7 @@ private func connectUnixSocket(path: String) -> Int32 {
     if res != 0 {
         let err = errno
         close(fd)
-        fail("无法连接主进程 Unix Socket: errno=\(err)")
+        fail("Failed to connect to parent Unix socket: errno=\(err)")
     }
 
     // 强制设置 5 秒收发超时，避免主进程异常退出后残留孤儿 root 进程
@@ -146,14 +146,14 @@ private func sendFD(unixFD: Int32, fdToSend: Int32, port: UInt16, errnoValue: In
     }
 
     if sent < 0 {
-        fail("发送 Socket FD 失败: errno=\(errno)")
+        fail("Failed to send socket FD: errno=\(errno)")
     }
 }
 
 // MARK: - Main Entry
 let args = CommandLine.arguments
 guard args.count >= 3 else {
-    fail("用法: PortBinder <unix_socket_path> <host:port> [...]")
+    fail("Usage: PortBinder <unix_socket_path> <host:port> [...]")
 }
 
 let unixPath = args[1]
@@ -164,12 +164,12 @@ defer { close(unixFD) }
 
 for spec in specs {
     guard let lastColon = spec.lastIndex(of: ":") else {
-        fail("无效绑定参数: \(spec)")
+        fail("Invalid bind spec: \(spec)")
     }
     let host = String(spec[..<lastColon])
     let portStr = String(spec[spec.index(after: lastColon)...])
     guard let port = UInt16(portStr) else {
-        fail("无效端口: \(portStr)")
+        fail("Invalid port: \(portStr)")
     }
 
     let (boundFD, errVal) = bindTCPListener(host: host, port: port)
