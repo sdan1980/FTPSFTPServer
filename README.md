@@ -37,10 +37,11 @@
 - Real-time enumeration and monitoring of all active network interfaces (Ethernet / Wi-Fi / Bridge / Virtual / VPN). Listens on all interfaces (`0.0.0.0`) by default and lists every reachable URL, or bind to a single interface with offline alerts.
 - One-click copy for URLs / `sftp` CLI commands, native QR code generation (for phones & tablets), and Bonjour (mDNS) LAN discovery.
 
-### 5. Dashboard + Menu Bar Monitoring & Multilingual UI
-- **Bilingual Native UI (English & 简体中文)**: Automatically follows your macOS system language and supports **instant live switching** from the toolbar or app menu without restarting.
+### 5. Apple HIG Native UI, Menu Bar Control Center & Multilingual Support
+- **Modern macOS Native Visuals**: Unified transparent titlebar, translucent `.sidebar` navigation, macOS System Settings–style grouped inset forms, Activity Monitor–style **60-second throughput chart**, Control Center–style menu bar popover, and frosted-glass HUD toasts — seamlessly adapting to Light and Dark modes.
+- **Bilingual Native UI (English & 简体中文)**: Automatically follows your macOS system language and supports **instant live switching** from the sidebar or app menu without restarting.
 - Persistent menu bar status item with live transfer speed; closing the dashboard keeps the server running silently in the background. Active transfers trigger a safety confirmation before stopping or quitting.
-- Real-time client count, download/upload speeds, **60-second live speed chart**, cumulative traffic, active client list with per-client disconnect, live bandwidth limiter (token bucket), auto sleep prevention (`IOPMAssertion`), and live logs.
+- Real-time client count, download/upload speeds, cumulative traffic, active client list with per-client disconnect, live bandwidth limiter (token bucket), auto sleep prevention (`IOPMAssertion`), and filterable live logs.
 
 ---
 
@@ -70,7 +71,7 @@ chmod +x scripts/build-app.sh scripts/build-dmg.sh
 ./scripts/build-dmg.sh
 ```
 
-> Pushing a `v*` tag (e.g. `git tag v1.3.0 && git push --tags`) triggers [.github/workflows/release.yml](.github/workflows/release.yml) to run the full self-test suite, compile a **Universal Binary (Apple Silicon + Intel)**, and publish `.dmg` and `.zip` artifacts to GitHub Releases.
+> Pushing a `v*` tag (e.g. `git tag v1.4.0 && git push --tags`) triggers [.github/workflows/release.yml](.github/workflows/release.yml) to run the full self-test suite, compile a **Universal Binary (Apple Silicon + Intel)**, and publish `.dmg` and `.zip` artifacts to GitHub Releases.
 
 ---
 

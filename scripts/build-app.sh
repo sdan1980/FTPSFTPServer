@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="FTPSFTPServer"
 DISPLAY_NAME_XML="FTP &amp; SFTP Server"
 BUNDLE_ID="com.github.ftpsftpserver"
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 cd "$ROOT_DIR"
 
@@ -105,7 +105,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>

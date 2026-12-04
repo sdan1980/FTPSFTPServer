@@ -37,11 +37,11 @@
 - 实时枚举并热监听本机全部活跃网卡（以太网 / Wi-Fi / 桥接 / 虚拟网卡 / VPN），默认监听全部网卡（`0.0.0.0`）并完整列出每张网卡的接入地址，也可指定绑定单张内网网卡（断线自动告警）。
 - 一键复制连接地址 / `sftp` 终端命令、原生二维码生成（手机/平板扫码直连）、Bonjour（mDNS）局域网广播发现。
 
-### 5. 主窗口 + 菜单栏双形态监控 & 原生多语言
-- **中/英双语原生支持**：默认自动跟随 macOS 系统语言，并支持在主窗口顶部工具栏与顶部应用菜单栏中**一键实时热切换（简体中文 / English / 跟随系统），无需重启应用**。
+### 5. Apple HIG 原生视觉、控制中心菜单栏 & 多语言
+- **现代 macOS 原生视觉体系**：一体化透明标题栏 + 半透明毛玻璃侧边栏、系统设置风格圆角分组表单、活动监视器风格 **60 秒实时速率趋势图**、控制中心风格菜单栏弹窗与毛玻璃悬浮轻提示，无缝适配浅色与深色模式。
+- **中/英双语原生支持**：默认自动跟随 macOS 系统语言，并支持在侧边栏底部与顶部应用菜单栏中**一键实时热切换（简体中文 / English / 跟随系统），无需重启应用**。
 - 顶部菜单栏常驻状态与实时网速显示，关闭主窗口后自动在后台继续运行，点击「退出」或「停止」在存在活跃传输时会弹出二次确认防误触。
-- 实时展示连接数、客户端下载/上传速率、**60 秒实时速率趋势图**、累计流量、活跃连接明细（含来源 IP、当前传输文件、支持单个断开）与轻量实时日志。
-- 内置令牌桶 **下载/上传限速器**（运行中实时热调生效）与 **自动防休眠（`IOPMAssertion`）**。
+- 实时展示连接数、客户端下载/上传速率、累计流量、活跃连接明细（含来源 IP、当前传输文件、支持单个断开）、支持级别筛选的实时日志、运行中实时限速与 **自动防休眠（`IOPMAssertion`）**。
 
 ---
 
@@ -71,7 +71,7 @@ chmod +x scripts/build-app.sh scripts/build-dmg.sh
 ./scripts/build-dmg.sh
 ```
 
-> 推送 `v*` 标签（如 `git tag v1.3.0 && git push --tags`）后，[.github/workflows/release.yml](.github/workflows/release.yml) 会自动运行全套端到端测试、在 macOS Runner 上编译 **Universal Binary（Apple Silicon + Intel）** 并上传 `.dmg` 与 `.zip` 到 GitHub Releases。
+> 推送 `v*` 标签（如 `git tag v1.4.0 && git push --tags`）后，[.github/workflows/release.yml](.github/workflows/release.yml) 会自动运行全套端到端测试、在 macOS Runner 上编译 **Universal Binary（Apple Silicon + Intel）** 并上传 `.dmg` 与 `.zip` 到 GitHub Releases。
 
 ---
 

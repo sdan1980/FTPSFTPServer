@@ -1,5 +1,21 @@
 # Changelog / 更新日志
 
+## v1.4.0 (2026-12-04)
+
+### English
+- **Apple macOS HIG SwiftUI Visual Redesign (`AppleDesignSystem.swift`)**:
+  - Built a native semantic design system using `NSVisualEffectView` (`.sidebar` & `.hudWindow` materials), macOS semantic colors, dynamic type hierarchy, and zero third-party libraries (fully compatible with macOS 11+ Light & Dark modes).
+  - Upgraded the main window to a modern unified transparent titlebar with a translucent sidebar split into 5 workspaces (**Overview & Access**, **Folder & Protocols**, **Security & Limits**, **Active Clients**, and **Activity Logs** with Warnings/Errors filtering) and macOS System Settings–style grouped inset forms.
+  - Redesigned the 60-second throughput chart in Apple Activity Monitor style (3 reference grid lines, Y-axis peak/mid scale, rounded strokes) and the menu bar popover in macOS Control Center card style, plus frosted-glass HUD toasts.
+
+### 简体中文
+- **Apple macOS HIG 原生 SwiftUI 视觉全面重构（`AppleDesignSystem.swift`）**：
+  - 打造零依赖原生语义设计系统，基于 `NSVisualEffectView`（`.sidebar` / `.hudWindow` 毛玻璃材质）、macOS 系统语义色与动态字阶，完美适配 macOS 11+ 浅色/深色模式与任意强调色。
+  - 主窗口升级为一体化透明标题栏 + 半透明毛玻璃侧边栏，清晰划分为 5 个工作区（**概览与接入**、**目录与协议**、**安全与限速**、**活跃连接**、**运行日志**支持按级别筛选），内容区采用系统设置风格圆角分组表单。
+  - 重绘 Apple 活动监视器风格 60 秒实时速率趋势图（三档刻度网格、Y 轴峰值/中值刻度、圆角笔触）与 macOS 控制中心风格菜单栏弹窗，轻提示升级为毛玻璃胶囊 HUD。
+
+---
+
 ## v1.3.0 (2026-12-04)
 
 ### English
