@@ -59,6 +59,42 @@ do {
     try FileManager.default.createSymbolicLink(atPath: escapeLink.path, withDestinationPath: "/etc/hosts")
     expect(jail.resolve("evil_link") == nil, "拦截指向共享目录外的软链接逃逸")
 
+    // P0-3: 悬空软链接拦截与 NUL 路径拦截
+    let danglingLink = tempRoot.appendingPathComponent("dangling_escape")
+    try FileManager.default.createSymbolicLink(
+        atPath: danglingLink.path,
+        withDestinationPath: "/tmp/ftpsftp_should_never_exist_\(UUID().uuidString).txt"
+    )
+    expect(jail.resolve("dangling_escape") == nil, "[P0-3] 拦截指向目录外的悬空软链接（防越权创建）")
+    expect(jail.resolve("bad\0name") == nil, "[P0-3] 拦截含 NUL 字节的畸形路径")
+
+    // P0-3: 严格区分删文件(unlink)与删空目录(rmdir)，禁止误删非空目录
+    let rwJailCheck = try FileSystemJail(rootDirectory: tempRoot.path, permission: .readWrite)
+    let nonEmptyDir = tempRoot.appendingPathComponent("keep_folder", isDirectory: true)
+    try FileManager.default.createDirectory(at: nonEmptyDir, withIntermediateDirectories: true, attributes: nil)
+    let innerFile = nonEmptyDir.appendingPathComponent("important.txt")
+    try "do not delete".write(to: innerFile, atomically: true, encoding: .utf8)
+
+    var blockedDeleteDirAsFile = false
+    do {
+        try rwJailCheck.removeFileOnly(at: nonEmptyDir)
+    } catch JailRemovalError.isDirectory {
+        blockedDeleteDirAsFile = true
+    } catch {}
+    expect(blockedDeleteDirAsFile, "[P0-3] removeFileOnly 拒绝删除目录")
+
+    var blockedRemoveNonEmpty = false
+    do {
+        try rwJailCheck.removeEmptyDirectoryOnly(at: nonEmptyDir)
+    } catch JailRemovalError.notEmpty {
+        blockedRemoveNonEmpty = true
+    } catch {}
+    expect(blockedRemoveNonEmpty && FileManager.default.fileExists(atPath: innerFile.path), "[P0-3] removeEmptyDirectoryOnly 拒绝误删非空目录且内部文件完好")
+
+    try rwJailCheck.removeFileOnly(at: innerFile)
+    try rwJailCheck.removeEmptyDirectoryOnly(at: nonEmptyDir)
+    expect(!FileManager.default.fileExists(atPath: nonEmptyDir.path), "[P0-3] 删除内部文件后可正常删除空目录")
+
     expect(!jail.canWrite(targetExists: false) && !jail.canDeleteOrRename, "只读模式禁止写入与删除")
 
     let uploadJail = try FileSystemJail(rootDirectory: tempRoot.path, permission: .uploadOnly)
@@ -248,6 +284,250 @@ do {
     limiter.consume(bytes: 1024 * 1024)
     let unlimitedElapsed = ProcessInfo.processInfo.systemUptime - t1
     expect(unlimitedElapsed < 0.05, String(format: "取消限速后零延迟放行（耗时 %.4fs）", unlimitedElapsed))
+}
+
+print("\n=== 7. P0 稳定性测试：连接数上限 + 跨线程踢人无 Double-Close + 启停竞态 ===")
+do {
+    // 7a. FTP 最大并发连接数上限测试（maxConnections = 2）
+    let (listenerFD, port) = try SocketHelpers.bindTCPListener(host: "127.0.0.1", port: 0)
+    var cfg = ServerConfig.defaultConfig()
+    cfg.rootDirectory = tempRoot.path
+    cfg.permission = .readOnly
+    cfg.ftpPort = port
+    let jail = try FileSystemJail(rootDirectory: tempRoot.path, permission: .readOnly)
+    let tracker = TrafficTracker()
+    let ftp = FTPServer(listenerFD: listenerFD, config: cfg, jail: jail, tracker: tracker, maxConnections: 2) { _, _, _ in }
+    ftp.start()
+    defer {
+        ftp.stop()
+        tracker.disconnectAll()
+    }
+
+    let c1 = SocketHelpers.connectWithTimeout(host: "127.0.0.1", port: port, timeoutMs: 3000)
+    let c2 = SocketHelpers.connectWithTimeout(host: "127.0.0.1", port: port, timeoutMs: 3000)
+    defer {
+        if let f = c1 { SocketHelpers.closeQuietly(f) }
+        if let f = c2 { SocketHelpers.closeQuietly(f) }
+    }
+    var got220 = false
+    if let f1 = c1, let f2 = c2 {
+        SocketHelpers.configureClientSocket(f1, timeoutSeconds: 3)
+        SocketHelpers.configureClientSocket(f2, timeoutSeconds: 3)
+        let l1 = (try? SocketHelpers.readLineCRLF(fd: f1)) ?? ""
+        let l2 = (try? SocketHelpers.readLineCRLF(fd: f2)) ?? ""
+        got220 = l1.hasPrefix("220") && l2.hasPrefix("220")
+    }
+    expect(got220, "[P0-5] 前 2 个并发连接正常接入收到 220 欢迎语")
+
+    // 第 3 个连接应收到 421 Too many connections
+    var rejectedThird = false
+    if let c3 = SocketHelpers.connectWithTimeout(host: "127.0.0.1", port: port, timeoutMs: 3000) {
+        SocketHelpers.configureClientSocket(c3, timeoutSeconds: 3)
+        let l3 = (try? SocketHelpers.readLineCRLF(fd: c3)) ?? ""
+        rejectedThird = l3.hasPrefix("421")
+        SocketHelpers.closeQuietly(c3)
+    }
+    expect(rejectedThird, "[P0-5] 超出 maxConnections 上限的第 3 个连接被 421 拒绝")
+
+    // 7b. 跨线程 disconnectAll 后活跃连接迅速归零（验证 shutdownOnly 无 double-close）
+    tracker.disconnectAll()
+    Thread.sleep(forTimeInterval: 0.25)
+    expect(tracker.activeCount() == 0, "[P0-2] 跨线程强制断开后所有会话安全退出并清理")
+
+    // 7c. ServerCoordinator 快速启停竞态测试（验证无幽灵监听与端口泄漏）
+    let coord = ServerCoordinator()
+    let probeBind = try SocketHelpers.bindTCPListener(host: "127.0.0.1", port: 0)
+    let testPort = probeBind.actualPort
+    SocketHelpers.closeQuietly(probeBind.fd)
+
+    var raceCfg = ServerConfig.defaultConfig()
+    raceCfg.rootDirectory = tempRoot.path
+    raceCfg.bindAddress = "127.0.0.1"
+    raceCfg.enableFTP = true
+    raceCfg.ftpPort = testPort
+    raceCfg.enableSFTP = false
+    raceCfg.preventSleep = false
+    raceCfg.enableBonjour = false
+
+    for _ in 0..<5 {
+        coord.start(config: raceCfg)
+        coord.stop()
+    }
+    Thread.sleep(forTimeInterval: 0.35)
+    let finalStopped = (coord.currentStatus() == .stopped)
+    var portFree = false
+    if let rebind = try? SocketHelpers.bindTCPListener(host: "127.0.0.1", port: testPort) {
+        portFree = true
+        SocketHelpers.closeQuietly(rebind.fd)
+    }
+    expect(finalStopped && portFree, "[P0-6] 连续快速 start/stop 竞态后状态为 stopped 且端口彻底释放无幽灵服务")
+}
+
+print("\n=== 8. P1 协议边界、防滥用与 URL 编码回归测试 ===")
+do {
+    // 8a. P1-6: URL 特殊字符 Percent-Encoding
+    let encodedQR = ConnectionURLBuilder.qrPayload(
+        ip: "192.168.1.10",
+        port: 2121,
+        proto: .ftp,
+        username: "u@name:1",
+        password: "p@ss/w#rd %",
+        allowAnonymous: false
+    )
+    let parsedURL = URL(string: encodedQR)
+    let comps = URLComponents(string: encodedQR)
+    expect(parsedURL != nil && parsedURL?.host == "192.168.1.10" && parsedURL?.port == 2121, "[P1-6] 含 @:/#% 空格的账密生成合法可解析 URL: \(encodedQR)")
+    expect(comps?.user == "u@name:1" && comps?.password == "p@ss/w#rd %", "[P1-6] URLComponents 解码还原后的用户名与密码完全一致")
+
+    let anonURL = ConnectionURLBuilder.sftpAddress(ip: "192.168.1.10", port: 22, username: "share", allowAnonymous: true)
+    expect(anonURL == "sftp://192.168.1.10", "[P1-6] SFTP 免密模式 URL 不附带用户名与默认端口")
+
+    // 8b. P1-2 & P0-3: FTP Bounce (PORT SSRF) 拦截 + FTP 协议层 DELE/RMD 非空目录防误删 + 连续登录失败限流
+    let (listenerFD, port) = try SocketHelpers.bindTCPListener(host: "127.0.0.1", port: 0)
+    var cfg = ServerConfig.defaultConfig()
+    cfg.rootDirectory = tempRoot.path
+    cfg.permission = .readWrite
+    cfg.ftpPort = port
+    cfg.username = "tester"
+    cfg.password = "pass1234"
+    let jail = try FileSystemJail(rootDirectory: tempRoot.path, permission: .readWrite)
+    let tracker = TrafficTracker()
+    let ftp = FTPServer(listenerFD: listenerFD, config: cfg, jail: jail, tracker: tracker) { _, _, _ in }
+    ftp.start()
+    defer {
+        ftp.stop()
+        tracker.disconnectAll()
+    }
+
+    let keepDir = tempRoot.appendingPathComponent("ftp_nonempty", isDirectory: true)
+    try FileManager.default.createDirectory(at: keepDir, withIntermediateDirectories: true, attributes: nil)
+    let keepFile = keepDir.appendingPathComponent("stay.txt")
+    try "keep me".write(to: keepFile, atomically: true, encoding: .utf8)
+
+    if let fd = SocketHelpers.connectWithTimeout(host: "127.0.0.1", port: port, timeoutMs: 3000) {
+        defer { SocketHelpers.closeQuietly(fd) }
+        SocketHelpers.configureClientSocket(fd, timeoutSeconds: 5)
+        func sendCmd(_ cmd: String) -> String {
+            if let d = (cmd + "\r\n").data(using: .utf8) {
+                try? SocketHelpers.writeAll(fd: fd, data: d)
+            }
+            return (try? SocketHelpers.readLineCRLF(fd: fd)) ?? ""
+        }
+
+        _ = try? SocketHelpers.readLineCRLF(fd: fd) // 220
+        _ = sendCmd("USER tester")
+        let loginResp = sendCmd("PASS pass1234")
+        expect(loginResp.hasPrefix("230"), "[P1-2] FTP 会话登录成功")
+
+        // 异 IP PORT 攻击必须被 504 拒绝
+        let bounceResp = sendCmd("PORT 192,168,99,99,40,1")
+        expect(bounceResp.hasPrefix("504"), "[P1-2] 拒绝异 IP PORT 请求防 FTP Bounce SSRF (\(bounceResp))")
+
+        // 低位特权端口 PORT 必须被 504 拒绝
+        let lowPortResp = sendCmd("PORT 127,0,0,1,0,80")
+        expect(lowPortResp.hasPrefix("504"), "[P1-2] 拒绝目标端口 <1024 的 PORT 请求 (\(lowPortResp))")
+
+        // 同 IP 合法高位端口允许
+        let okPortResp = sendCmd("PORT 127,0,0,1,199,200")
+        expect(okPortResp.hasPrefix("200"), "[P1-2] 同 IP 合法高位 PORT 命令正常放行 (\(okPortResp))")
+
+        // 协议层 DELE / RMD 非空目录均必须失败且保留文件
+        let deleDirResp = sendCmd("DELE ftp_nonempty")
+        let rmdNonEmptyResp = sendCmd("RMD ftp_nonempty")
+        expect(
+            deleDirResp.hasPrefix("550") && rmdNonEmptyResp.hasPrefix("550") && FileManager.default.fileExists(atPath: keepFile.path),
+            "[P0-3] FTP 协议层 DELE 与 RMD 均拒绝误删非空目录且文件完好"
+        )
+        _ = sendCmd("QUIT")
+    } else {
+        expect(false, "[P1-2] 连接本地 FTP 失败")
+    }
+
+    // 8c. P1-1/P1-2: 连续 6 次错误密码触发 421 强制断开
+    if let fd2 = SocketHelpers.connectWithTimeout(host: "127.0.0.1", port: port, timeoutMs: 3000) {
+        defer { SocketHelpers.closeQuietly(fd2) }
+        SocketHelpers.configureClientSocket(fd2, timeoutSeconds: 5)
+        _ = try? SocketHelpers.readLineCRLF(fd: fd2) // 220
+        var lastResp = ""
+        for _ in 0..<6 {
+            try? SocketHelpers.writeAll(fd: fd2, data: Data("USER tester\r\n".utf8))
+            _ = try? SocketHelpers.readLineCRLF(fd: fd2)
+            try? SocketHelpers.writeAll(fd: fd2, data: Data("PASS wrong_pw\r\n".utf8))
+            lastResp = (try? SocketHelpers.readLineCRLF(fd: fd2)) ?? ""
+        }
+        expect(lastResp.hasPrefix("421"), "[P1-1] FTP 连续 6 次认证失败触发 421 强制断开 (\(lastResp))")
+    } else {
+        expect(false, "[P1-1] 连接本地 FTP 失败")
+    }
+
+    // 8d. P0-3 / P1-5: 真实 OpenSSH sftp 拒绝 rmdir 非空目录且内部文件完好
+    let (sftpFD, sftpPort) = try SocketHelpers.bindTCPListener(host: "127.0.0.1", port: 0)
+    var sftpCfg = ServerConfig.defaultConfig()
+    sftpCfg.rootDirectory = tempRoot.path
+    sftpCfg.permission = .readWrite
+    sftpCfg.sftpPort = sftpPort
+    sftpCfg.sftpAllowAnonymous = true
+    let sftpSrv = SFTPServer(listenerFD: sftpFD, config: sftpCfg, jail: jail, tracker: tracker) { _, _, _ in }
+    sftpSrv.start()
+    defer { sftpSrv.stop() }
+
+    let sftpBatch = tempRoot.appendingPathComponent("sftp_rmdir_test.batch")
+    try "rmdir ftp_nonempty\nbye\n".write(to: sftpBatch, atomically: true, encoding: .utf8)
+    let rmdirRes = runProcess("/usr/bin/sftp", args: [
+        "-P", "\(sftpPort)",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "PubkeyAuthentication=no",
+        "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no",
+        "-o", "BatchMode=yes",
+        "-b", sftpBatch.path,
+        "127.0.0.1"
+    ])
+    try? FileManager.default.removeItem(at: sftpBatch)
+    expect(
+        rmdirRes.exitCode != 0 && FileManager.default.fileExists(atPath: keepFile.path),
+        "[P0-3/P1-5] OpenSSH sftp rmdir 拒绝删除非空目录且内部文件完好"
+    )
+}
+
+print("\n=== 9. P2 性能与安全细节测试：私钥 0600 原子写入 + 恒定时间比对 + DateFormatter 复用 ===")
+do {
+    // 9a. P2-3: 私钥 0600 原子持久化与重载一致
+    let keyTestURL = tempRoot.appendingPathComponent("hostkey_dir/ssh_host_ed25519.key")
+    let k1 = SSHHostKeyStore.loadOrGenerateEd25519HostKey(at: keyTestURL)
+    let k2 = SSHHostKeyStore.loadOrGenerateEd25519HostKey(at: keyTestURL)
+    let attrs = try FileManager.default.attributesOfItem(atPath: keyTestURL.path)
+    let perm = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    expect(k1.rawRepresentation == k2.rawRepresentation, "[P2-3] SSH 主机私钥持久化与二次加载一致")
+    expect(perm == 0o600, String(format: "[P2-3] SSH 主机私钥原子创建权限严格为 0600 (实际 0%o)", perm))
+
+    var warned = false
+    _ = SSHHostKeyStore.loadOrGenerateEd25519HostKey(
+        at: URL(fileURLWithPath: "/dev/null/cannot_create/host.key"),
+        logWarning: { _ in warned = true }
+    )
+    expect(warned, "[P2-3] 私钥持久化失败时触发明确告警而非静默忽略")
+
+    // 9b. P2-4: 恒定时间比较
+    expect(
+        ConstantTime.equals("abc123!@#", "abc123!@#")
+            && !ConstantTime.equals("abc123!@#", "abc123!@$")
+            && !ConstantTime.equals("short", "longer")
+            && ConstantTime.equals("", ""),
+        "[P2-4] 恒定时间密码比对逻辑准确"
+    )
+
+    // 9c. P2-1: 线程局部 DateFormatter 复用（1000 次格式化快速完成）
+    let helloURL = tempRoot.appendingPathComponent("hello.txt")
+    let t0 = ProcessInfo.processInfo.systemUptime
+    var sampleLine = ""
+    for _ in 0..<1000 {
+        sampleLine = FileSystemJail.unixListLine(for: helloURL) ?? ""
+        _ = FileSystemJail.mlsdFacts(for: helloURL)
+    }
+    let dt = ProcessInfo.processInfo.systemUptime - t0
+    expect(sampleLine.contains("hello.txt") && dt < 0.8, String(format: "[P2-1] 线程局部 DateFormatter 缓存 1000 次列表格式化耗时 %.3fs", dt))
 }
 
 print("\n=== 测试结果汇总：通过 \(passed) 项，失败 \(failed) 项 ===")

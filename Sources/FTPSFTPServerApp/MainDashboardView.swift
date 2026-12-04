@@ -528,6 +528,10 @@ public struct MainDashboardView: View {
                                 ForEach(viewModel.interfaces) { iface in
                                     Text(iface.label).tag(iface.ipAddress)
                                 }
+                                if viewModel.config.bindAddress != "0.0.0.0"
+                                    && !viewModel.interfaces.contains(where: { $0.ipAddress == viewModel.config.bindAddress }) {
+                                    Text("离线网卡 — \(viewModel.config.bindAddress)").tag(viewModel.config.bindAddress)
+                                }
                             }
                             .labelsHidden()
                             .disabled(viewModel.isEditingLocked)
@@ -536,6 +540,19 @@ public struct MainDashboardView: View {
                                 Image(systemName: "arrow.clockwise")
                             }
                             .help("刷新本机活跃网卡")
+                        }
+
+                        if let offlineWarn = viewModel.boundInterfaceOfflineWarning {
+                            HStack(spacing: 6) {
+                                Image(systemName: "wifi.exclamationmark")
+                                    .foregroundColor(.orange)
+                                Text(offlineWarn)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.orange)
+                            }
+                            .padding(8)
+                            .background(Color.orange.opacity(0.1))
+                            .cornerRadius(6)
                         }
 
                         VStack(spacing: 8) {
@@ -575,7 +592,6 @@ public struct MainDashboardView: View {
                         .cornerRadius(4)
                     Text(addr)
                         .font(.system(size: 12, design: .monospaced))
-                        .textSelectionFallback(addr)
                     Spacer()
                     Button("复制地址") {
                         viewModel.copyToClipboard(addr, label: "FTP 地址")
@@ -730,7 +746,8 @@ public struct MainDashboardView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(viewModel.logs.reversed()) { entry in
+                    ForEach(viewModel.logs.indices.reversed(), id: \.self) { idx in
+                        let entry = viewModel.logs[idx]
                         HStack(alignment: .top, spacing: 8) {
                             Text(Self.logTimeFormatter.string(from: entry.timestamp))
                                 .font(.system(size: 11, design: .monospaced))
@@ -830,11 +847,5 @@ public struct MainDashboardView: View {
                     .padding(.bottom, 16)
             }
         }
-    }
-}
-
-private extension View {
-    func textSelectionFallback(_ text: String) -> some View {
-        self
     }
 }

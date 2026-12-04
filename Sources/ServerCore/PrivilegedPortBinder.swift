@@ -16,6 +16,27 @@ public struct PortBindRequest {
 /// - 端口 < 1024（如 21 / 22）：先尝试直接绑定，若 EACCES 则通过内置 PortBinder 弹出一次原生系统管理员确认框，
 ///   在一次授权内批量绑定所有特权端口并通过 SCM_RIGHTS 移交 FD 给普通权限的主进程。
 public enum PrivilegedPortBinder {
+    private static let authLock = NSLock()
+    private static var activeAuthProcess: Process?
+    private static var activeAuthUnixFD: Int32 = -1
+    private static var authCancelled = false
+
+    /// 取消正在等待管理员授权弹窗的 osascript 子进程（用于用户中途点停止或退出）
+    public static func cancelPendingAuthorization() {
+        authLock.lock()
+        authCancelled = true
+        let proc = activeAuthProcess
+        let fd = activeAuthUnixFD
+        authLock.unlock()
+
+        if let p = proc, p.isRunning {
+            p.terminate()
+        }
+        if fd >= 0 {
+            SocketHelpers.shutdownOnly(fd)
+        }
+    }
+
     public static func bindListeners(_ requests: [PortBindRequest]) throws -> [UInt16: Int32] {
         var bound: [UInt16: Int32] = [:]
         var needPrivilege: [PortBindRequest] = []
@@ -53,14 +74,12 @@ public enum PrivilegedPortBinder {
 
     private static func locateHelperBinary() -> String? {
         let fm = FileManager.default
-        // 1. .app 包内同级可执行目录（Contents/MacOS/PortBinder）
         if let execURL = Bundle.main.executableURL {
             let candidate = execURL.deletingLastPathComponent().appendingPathComponent("PortBinder").path
             if fm.isExecutableFile(atPath: candidate) {
                 return candidate
             }
         }
-        // 2. swift run / 命令行构建同级目录（.build/debug/PortBinder）
         if let arg0 = ProcessInfo.processInfo.arguments.first {
             let candidate = URL(fileURLWithPath: arg0)
                 .deletingLastPathComponent()
@@ -80,16 +99,39 @@ public enum PrivilegedPortBinder {
             )
         }
 
-        let socketPath = "/tmp/ftpsftp-bind-\(UUID().uuidString.prefix(12)).sock"
-        unlink(socketPath)
+        // 在 0o700 私有临时目录中创建 0o600 Unix Socket（root 天然可连，杜绝本机其他低权限进程抢连注入）
+        let tempDir = "/tmp/ftpsftp-bind-\(UUID().uuidString.prefix(12))"
+        guard mkdir(tempDir, 0o700) == 0 else {
+            throw SocketError.privilegedBindFailed("无法创建临时移交目录 (errno=\(errno))")
+        }
+        let socketPath = "\(tempDir)/s.sock"
 
-        let serverUnixFD = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard serverUnixFD >= 0 else {
+        let rawServerFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard rawServerFD >= 0 else {
+            rmdir(tempDir)
             throw SocketError.privilegedBindFailed("无法创建本地移交通道 (errno=\(errno))")
         }
+
+        let fdCloseLock = NSLock()
+        var closedServerFD = false
+        let closeServerFDOnce: () -> Void = {
+            fdCloseLock.lock()
+            let shouldClose = !closedServerFD
+            closedServerFD = true
+            fdCloseLock.unlock()
+            if shouldClose {
+                SocketHelpers.closeQuietly(rawServerFD)
+            }
+        }
+
         defer {
-            close(serverUnixFD)
+            authLock.lock()
+            activeAuthProcess = nil
+            activeAuthUnixFD = -1
+            authLock.unlock()
+            closeServerFDOnce()
             unlink(socketPath)
+            rmdir(tempDir)
         }
 
         var addr = sockaddr_un()
@@ -104,13 +146,13 @@ public enum PrivilegedPortBinder {
 
         let bindRes = withUnsafePointer(to: &addr) { ptr -> Int32 in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                bind(serverUnixFD, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                bind(rawServerFD, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard bindRes == 0, listen(serverUnixFD, 1) == 0 else {
+        guard bindRes == 0, listen(rawServerFD, 1) == 0 else {
             throw SocketError.privilegedBindFailed("本地移交通道初始化失败 (errno=\(errno))")
         }
-        chmod(socketPath, 0o777)
+        chmod(socketPath, 0o600)
 
         // 构造单次 osascript 管理员授权命令
         let escapedHelper = shellEscape(helperPath)
@@ -130,7 +172,13 @@ public enum PrivilegedPortBinder {
         process.standardError = stderrPipe
         process.standardOutput = Pipe()
 
-        // 在后台异步等待 accept 并接收所有 FD
+        authLock.lock()
+        authCancelled = false
+        activeAuthProcess = process
+        activeAuthUnixFD = rawServerFD
+        authLock.unlock()
+
+        let resultLock = NSLock()
         let group = DispatchGroup()
         var receivedFDs: [UInt16: Int32] = [:]
         var receiveError: Error?
@@ -139,19 +187,56 @@ public enum PrivilegedPortBinder {
         DispatchQueue.global(qos: .userInitiated).async {
             defer { group.leave() }
 
-            // 等待 Helper 连接（最长 120 秒等待用户输入管理员密码/Touch ID）
-            var pfd = pollfd(fd: serverUnixFD, events: Int16(POLLIN), revents: 0)
-            let pollRes = poll(&pfd, 1, 120_000)
-            guard pollRes > 0 else {
-                return
-            }
+            // 分段 poll 等待 Helper 连接（最长 120 秒，每 250ms 响应一次取消）
+            var waitedMs = 0
+            var ready = false
+            while waitedMs < 120_000 {
+                authLock.lock()
+                let cancelled = authCancelled
+                authLock.unlock()
+                if cancelled { return }
 
-            let clientFD = accept(serverUnixFD, nil, nil)
+                var pfd = pollfd(fd: rawServerFD, events: Int16(POLLIN), revents: 0)
+                let pollRes = poll(&pfd, 1, 250)
+                if pollRes < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                if pollRes > 0 {
+                    if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        return
+                    }
+                    ready = true
+                    break
+                }
+                waitedMs += 250
+            }
+            guard ready else { return }
+
+            let clientFD = accept(rawServerFD, nil, nil)
             guard clientFD >= 0 else {
+                resultLock.lock()
                 receiveError = SocketError.privilegedBindFailed("接收特权端口移交连接失败")
+                resultLock.unlock()
                 return
             }
             defer { close(clientFD) }
+
+            // 为移交通道设置 10 秒超时，防止对端异常卡死
+            var tv = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            // 校验 Unix Socket 对端凭据必须为 root (uid == 0) 或当前进程自身 uid
+            var peerUID: uid_t = uid_t.max
+            var peerGID: gid_t = gid_t.max
+            guard getpeereid(clientFD, &peerUID, &peerGID) == 0,
+                  (peerUID == 0 || peerUID == geteuid()) else {
+                resultLock.lock()
+                receiveError = SocketError.privilegedBindFailed("拒绝来自未授权进程的连接请求")
+                resultLock.unlock()
+                return
+            }
 
             for _ in 0..<requests.count {
                 do {
@@ -159,12 +244,18 @@ public enum PrivilegedPortBinder {
                     if fd >= 0 {
                         var yes: Int32 = 1
                         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+                        resultLock.lock()
                         receivedFDs[port] = fd
+                        resultLock.unlock()
                     } else {
+                        resultLock.lock()
                         receiveError = SocketError.bindFailed(port: port, errnoValue: errVal)
+                        resultLock.unlock()
                     }
                 } catch {
+                    resultLock.lock()
                     receiveError = error
+                    resultLock.unlock()
                     break
                 }
             }
@@ -173,22 +264,54 @@ public enum PrivilegedPortBinder {
             _ = send(clientFD, &ack, 1, 0)
         }
 
+        // 超时看门狗：125 秒后强制终止未完成的 osascript 子进程
+        var timedOut = false
+        let timeoutWork = DispatchWorkItem {
+            if process.isRunning {
+                timedOut = true
+                process.terminate()
+                SocketHelpers.shutdownOnly(rawServerFD)
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 125.0, execute: timeoutWork)
+
         do {
             try process.run()
         } catch {
-            close(serverUnixFD)
+            timeoutWork.cancel()
+            SocketHelpers.shutdownOnly(rawServerFD)
+            group.wait()
             throw SocketError.privilegedBindFailed("无法拉起系统管理员授权框：\(error.localizedDescription)")
         }
 
         process.waitUntilExit()
+        timeoutWork.cancel()
+
+        // 唤醒并等待后台接收线程结束后，再读取结果（杜绝任何并发访问与 double-close）
+        SocketHelpers.shutdownOnly(rawServerFD)
+        group.wait()
+
+        resultLock.lock()
+        let fds = receivedFDs
+        let recvErr = receiveError
+        resultLock.unlock()
+
+        authLock.lock()
+        let wasCancelled = authCancelled
+        authLock.unlock()
+
+        if wasCancelled {
+            for fd in fds.values { SocketHelpers.closeQuietly(fd) }
+            throw SocketError.privilegedBindFailed("已取消服务启动。")
+        }
+
+        if timedOut {
+            for fd in fds.values { SocketHelpers.closeQuietly(fd) }
+            throw SocketError.privilegedBindFailed("等待管理员授权超时（120 秒），请重试或改用 1024 以上端口。")
+        }
+
         if process.terminationStatus != 0 {
-            // 如果用户取消了授权弹窗，关闭 serverUnixFD 唤醒 poll
-            shutdown(serverUnixFD, SHUT_RDWR)
-            close(serverUnixFD)
-            group.wait()
-            for fd in receivedFDs.values {
-                SocketHelpers.closeQuietly(fd)
-            }
+            for fd in fds.values { SocketHelpers.closeQuietly(fd) }
             let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
             let errStr = String(data: errData, encoding: .utf8) ?? ""
             if errStr.contains("-128") || errStr.lowercased().contains("cancel") {
@@ -197,23 +320,17 @@ public enum PrivilegedPortBinder {
             throw SocketError.privilegedBindFailed("特权端口授权失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
 
-        group.wait()
-
-        if let err = receiveError {
-            for fd in receivedFDs.values {
-                SocketHelpers.closeQuietly(fd)
-            }
+        if let err = recvErr {
+            for fd in fds.values { SocketHelpers.closeQuietly(fd) }
             throw err
         }
 
-        guard receivedFDs.count == requests.count else {
-            for fd in receivedFDs.values {
-                SocketHelpers.closeQuietly(fd)
-            }
+        guard fds.count == requests.count else {
+            for fd in fds.values { SocketHelpers.closeQuietly(fd) }
             throw SocketError.privilegedBindFailed("未能完整接收到所有特权端口句柄，请重试。")
         }
 
-        return receivedFDs
+        return fds
     }
 
     private static func alignCmsg(_ len: Int) -> Int {

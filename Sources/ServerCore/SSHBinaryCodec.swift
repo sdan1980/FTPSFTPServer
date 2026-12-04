@@ -1,6 +1,23 @@
 import Foundation
+import Darwin
 import CryptoKit
 import CommonCrypto
+
+/// 恒定时间字节/字符串比较，避免密码校验的时序侧信道差异
+public enum ConstantTime {
+    public static func equals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        let maxLen = max(a.count, b.count)
+        var diff: UInt8 = (a.count == b.count) ? 0 : 1
+        for i in 0..<maxLen {
+            let ca: UInt8 = i < a.count ? a[i] : 0
+            let cb: UInt8 = i < b.count ? b[i] : 0
+            diff |= (ca ^ cb)
+        }
+        return diff == 0
+    }
+}
 
 // MARK: - SSH 二进制读写缓冲
 
@@ -154,11 +171,19 @@ public enum SSHProtocolError: LocalizedError {
 // MARK: - 持久化 Ed25519 主机密钥 & 公钥解析
 
 public enum SSHHostKeyStore {
-    public static func loadOrGenerateEd25519HostKey() -> Curve25519.Signing.PrivateKey {
+    public static func defaultHostKeyURL() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let dir = appSupport.appendingPathComponent("FTPSFTPServer", isDirectory: true)
-        let keyURL = dir.appendingPathComponent("ssh_host_ed25519.key")
+        return dir.appendingPathComponent("ssh_host_ed25519.key")
+    }
+
+    public static func loadOrGenerateEd25519HostKey(
+        at customURL: URL? = nil,
+        logWarning: ((String) -> Void)? = nil
+    ) -> Curve25519.Signing.PrivateKey {
+        let keyURL = customURL ?? defaultHostKeyURL()
+        let dir = keyURL.deletingLastPathComponent()
 
         if let raw = try? Data(contentsOf: keyURL),
            raw.count == 32,
@@ -167,10 +192,53 @@ public enum SSHHostKeyStore {
         }
 
         let newKey = Curve25519.Signing.PrivateKey()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
-        try? newKey.rawRepresentation.write(to: keyURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+            try writePrivateKeySecurely(newKey.rawRepresentation, to: keyURL)
+        } catch {
+            logWarning?("无法持久化保存 SSH 主机密钥（\(keyURL.path)）：\(error.localizedDescription)。下次重启将重新生成主机指纹。")
+        }
         return newKey
+    }
+
+    /// 使用 POSIX open(..., 0o600) 原子以 0600 权限创建并写入私钥，消除先 0644 后 chmod 的权限竞态窗口
+    private static func writePrivateKeySecurely(_ raw: Data, to url: URL) throws {
+        let tmpPath = url.path + ".tmp.\(UUID().uuidString.prefix(8))"
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: String(cString: strerror(errno))
+            ])
+        }
+        var writeFailed: Int32 = 0
+        raw.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var total = 0
+            while total < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: total), raw.count - total)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    writeFailed = errno
+                    break
+                }
+                total += n
+            }
+        }
+        let closeRes = Darwin.close(fd)
+        if writeFailed != 0 || closeRes != 0 {
+            Darwin.unlink(tmpPath)
+            let err = writeFailed != 0 ? writeFailed : errno
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
+                NSLocalizedDescriptionKey: String(cString: strerror(err))
+            ])
+        }
+        if Darwin.rename(tmpPath, url.path) != 0 {
+            let err = errno
+            Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
+                NSLocalizedDescriptionKey: String(cString: strerror(err))
+            ])
+        }
     }
 
     /// 解析 OpenSSH 格式的 authorized_keys 文本，提取所有 ssh-ed25519 原始 32 字节公钥
@@ -400,8 +468,8 @@ public final class SSHCipherState {
                 | (UInt32(lengthBytes[1]) << 16)
                 | (UInt32(lengthBytes[2]) << 8)
                 | UInt32(lengthBytes[3])
-            guard packetLen >= 5, packetLen <= 512 * 1024 else {
-                throw SSHProtocolError.invalidPacket("GCM 数据包长度非法: \(packetLen)")
+            guard packetLen >= 16, packetLen <= 512 * 1024, (packetLen % 16) == 0 else {
+                throw SSHProtocolError.invalidPacket("GCM 数据包长度或对齐非法: \(packetLen)")
             }
             let ciphertext = try SocketHelpers.readExact(fd: fd, count: Int(packetLen))
             let tag = try SocketHelpers.readExact(fd: fd, count: 16)
@@ -413,8 +481,8 @@ public final class SSHCipherState {
 
             let padLen = Int(plaintext[0])
             let payloadLen = Int(packetLen) - 1 - padLen
-            guard payloadLen >= 0 else {
-                throw SSHProtocolError.invalidPacket("GCM padding 长度非法")
+            guard padLen >= 4, payloadLen >= 0 else {
+                throw SSHProtocolError.invalidPacket("GCM padding 长度非法: \(padLen)")
             }
             return plaintext.subdata(in: 1..<(1 + payloadLen))
         } else {
@@ -424,8 +492,8 @@ public final class SSHCipherState {
                 | (UInt32(firstBlock[1]) << 16)
                 | (UInt32(firstBlock[2]) << 8)
                 | UInt32(firstBlock[3])
-            guard packetLen >= 12, packetLen <= 512 * 1024 else {
-                throw SSHProtocolError.invalidPacket("CTR 数据包长度非法: \(packetLen)")
+            guard packetLen >= 12, packetLen <= 512 * 1024, ((4 + packetLen) % 16) == 0 else {
+                throw SSHProtocolError.invalidPacket("CTR 数据包长度或对齐非法: \(packetLen)")
             }
             let remainingEncLen = Int(4 + packetLen) - 16
             guard remainingEncLen >= 0 else {
@@ -448,8 +516,8 @@ public final class SSHCipherState {
 
             let padLen = Int(unencrypted[4])
             let payloadLen = Int(packetLen) - 1 - padLen
-            guard payloadLen >= 0 else {
-                throw SSHProtocolError.invalidPacket("CTR padding 长度非法")
+            guard padLen >= 4, payloadLen >= 0 else {
+                throw SSHProtocolError.invalidPacket("CTR padding 长度非法: \(padLen)")
             }
             return unencrypted.subdata(in: 5..<(5 + payloadLen))
         }

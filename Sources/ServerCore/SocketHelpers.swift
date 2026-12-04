@@ -118,6 +118,22 @@ public enum SocketHelpers {
         return String(cString: buf)
     }
 
+    public static func getPeerIPv4Address(fd: Int32) -> String? {
+        var addr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let res = withUnsafeMutablePointer(to: &addr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                getpeername(fd, saPtr, &len)
+            }
+        }
+        guard res == 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &addr.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
+            return nil
+        }
+        return String(cString: buf)
+    }
+
     public static func getPeerAddress(fd: Int32) -> String {
         var addr = sockaddr_in()
         var len = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -220,10 +236,67 @@ public enum SocketHelpers {
         return String(bytes: bytes, encoding: .utf8) ?? String(bytes: bytes, encoding: .isoLatin1) ?? ""
     }
 
+    /// 仅调用 shutdown 唤醒阻塞中的读写线程，不释放 FD 号，避免跨线程 double-close
+    public static func shutdownOnly(_ fd: Int32) {
+        if fd >= 0 {
+            shutdown(fd, SHUT_RDWR)
+        }
+    }
+
     public static func closeQuietly(_ fd: Int32) {
         if fd >= 0 {
             shutdown(fd, SHUT_RDWR)
             close(fd)
         }
+    }
+
+    /// 带超时的非阻塞 TCP connect（避免阻塞 connect 默认 75s 卡死线程）
+    public static func connectWithTimeout(host: String, port: UInt16, timeoutMs: Int32 = 10_000) -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
+            close(fd)
+            return nil
+        }
+
+        let origFlags = fcntl(fd, F_GETFL, 0)
+        if origFlags < 0 || fcntl(fd, F_SETFL, origFlags | O_NONBLOCK) < 0 {
+            close(fd)
+            return nil
+        }
+
+        let res = withUnsafePointer(to: &addr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        if res != 0 {
+            if errno != EINPROGRESS {
+                close(fd)
+                return nil
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let pr = poll(&pfd, 1, timeoutMs)
+            guard pr > 0 else {
+                close(fd)
+                return nil
+            }
+            var soError: Int32 = 0
+            var errLen = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &errLen) == 0, soError == 0 else {
+                close(fd)
+                return nil
+            }
+        }
+
+        // 恢复阻塞模式
+        _ = fcntl(fd, F_SETFL, origFlags)
+        return fd
     }
 }

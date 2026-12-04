@@ -27,7 +27,7 @@ jobs:
       - name: Generate AppIcon.icns & Assemble Universal .app / .dmg / .zip
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.0"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.2.0"; fi
 
           mkdir -p Resources dist .build
           swiftc scripts/generate-icon.swift -o .build/generate-icon -framework AppKit -framework ImageIO
@@ -67,7 +67,7 @@ jobs:
               <key>CFBundleShortVersionString</key>
               <string>${VERSION}</string>
               <key>CFBundleVersion</key>
-              <string>1</string>
+              <string>3</string>
               <key>LSMinimumSystemVersion</key>
               <string>11.0</string>
               <key>NSHighResolutionCapable</key>

@@ -2,7 +2,15 @@ import SwiftUI
 import AppKit
 import CoreImage
 
+/// 原生二维码视图（P2-2：复用全局单例 CIContext + NSCache 缓存位图，避免 1Hz 界面刷新重复渲染）
 public struct QRCodeImageView: View {
+    private static let sharedContext = CIContext()
+    private static let imageCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 16
+        return cache
+    }()
+
     public let content: String
     public let size: CGFloat
 
@@ -12,7 +20,7 @@ public struct QRCodeImageView: View {
     }
 
     public var body: some View {
-        if let nsImage = generateQRCode(from: content, targetSize: size) {
+        if let nsImage = Self.cachedOrGenerateQRCode(from: content, targetSize: size) {
             Image(nsImage: nsImage)
                 .interpolation(.none)
                 .resizable()
@@ -26,7 +34,12 @@ public struct QRCodeImageView: View {
         }
     }
 
-    private func generateQRCode(from string: String, targetSize: CGFloat) -> NSImage? {
+    private static func cachedOrGenerateQRCode(from string: String, targetSize: CGFloat) -> NSImage? {
+        let cacheKey = "\(Int(targetSize))|\(string)" as NSString
+        if let cached = imageCache.object(forKey: cacheKey) {
+            return cached
+        }
+
         guard let data = string.data(using: .utf8),
               let filter = CIFilter(name: "CIQRCodeGenerator") else {
             return nil
@@ -39,10 +52,11 @@ public struct QRCodeImageView: View {
         let scaleY = targetSize / outputImage.extent.size.height
         let transformed = outputImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
 
-        let context = CIContext()
-        guard let cgImage = context.createCGImage(transformed, from: transformed.extent) else {
+        guard let cgImage = sharedContext.createCGImage(transformed, from: transformed.extent) else {
             return nil
         }
-        return NSImage(cgImage: cgImage, size: NSSize(width: targetSize, height: targetSize))
+        let img = NSImage(cgImage: cgImage, size: NSSize(width: targetSize, height: targetSize))
+        imageCache.setObject(img, forKey: cacheKey)
+        return img
     }
 }

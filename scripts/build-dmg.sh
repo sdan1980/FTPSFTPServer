@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="FTPSFTPServer"
 DISPLAY_NAME="FTP & SFTP Server"
-VERSION="1.1.0"
+VERSION="1.2.0"
 ARCH="$(uname -m)"
 
 cd "$ROOT_DIR"
@@ -15,6 +15,11 @@ cd "$ROOT_DIR"
 APP_BUNDLE="$ROOT_DIR/dist/${APP_NAME}.app"
 DMG_STAGING="$ROOT_DIR/.build/dmg-staging"
 DMG_OUT="$ROOT_DIR/dist/${APP_NAME}-${VERSION}-${ARCH}.dmg"
+
+cleanup() {
+    rm -rf "$DMG_STAGING"
+}
+trap cleanup EXIT
 
 rm -rf "$DMG_STAGING" "$DMG_OUT"
 mkdir -p "$DMG_STAGING"
@@ -30,6 +35,5 @@ hdiutil create \
     -format UDZO \
     "$DMG_OUT"
 
-rm -rf "$DMG_STAGING"
 echo "==> DMG 构建完成：$DMG_OUT"
 ls -lh "$DMG_OUT"

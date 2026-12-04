@@ -8,13 +8,15 @@ public final class FTPServer {
     private let tracker: TrafficTracker
     private let downloadLimiter: BandwidthLimiter
     private let uploadLimiter: BandwidthLimiter
+    private let maxConnections: Int
     private let logHandler: (LogLevel, String, String) -> Void
 
     private let acceptQueue = DispatchQueue(label: "com.ftpsftpserver.ftp.accept")
-    private let sessionQueue = DispatchQueue(label: "com.ftpsftpserver.ftp.sessions", attributes: .concurrent)
 
     private let stateLock = NSLock()
     private var isStopped = false
+    private var listenerClosed = false
+    private var activeSessionCount = 0
 
     public init(
         listenerFD: Int32,
@@ -23,6 +25,7 @@ public final class FTPServer {
         tracker: TrafficTracker,
         downloadLimiter: BandwidthLimiter = BandwidthLimiter(bytesPerSecond: 0),
         uploadLimiter: BandwidthLimiter = BandwidthLimiter(bytesPerSecond: 0),
+        maxConnections: Int = 64,
         logHandler: @escaping (LogLevel, String, String) -> Void
     ) {
         self.listenerFD = listenerFD
@@ -31,6 +34,7 @@ public final class FTPServer {
         self.tracker = tracker
         self.downloadLimiter = downloadLimiter
         self.uploadLimiter = uploadLimiter
+        self.maxConnections = max(1, maxConnections)
         self.logHandler = logHandler
     }
 
@@ -48,7 +52,18 @@ public final class FTPServer {
         }
         isStopped = true
         stateLock.unlock()
-        SocketHelpers.closeQuietly(listenerFD)
+        // 仅 shutdown 唤醒 accept，唯一 close 归 acceptLoop 的 defer，杜绝跨线程 double-close
+        SocketHelpers.shutdownOnly(listenerFD)
+    }
+
+    private func closeListenerOnce() {
+        stateLock.lock()
+        let shouldClose = !listenerClosed
+        listenerClosed = true
+        stateLock.unlock()
+        if shouldClose {
+            SocketHelpers.closeQuietly(listenerFD)
+        }
     }
 
     private func shouldStop() -> Bool {
@@ -58,8 +73,43 @@ public final class FTPServer {
         return v
     }
 
+    private func tryAcquireSessionSlot() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if activeSessionCount >= maxConnections {
+            return false
+        }
+        activeSessionCount += 1
+        return true
+    }
+
+    private func releaseSessionSlot() {
+        stateLock.lock()
+        activeSessionCount = max(0, activeSessionCount - 1)
+        stateLock.unlock()
+    }
+
     private func acceptLoop() {
+        defer { closeListenerOnce() }
         while !shouldStop() {
+            var pfd = pollfd(fd: listenerFD, events: Int16(POLLIN), revents: 0)
+            let pr = poll(&pfd, 1, 500)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                if shouldStop() { break }
+                logHandler(.error, "FTP", "监听 poll 异常 (errno=\(errno))，退出监听循环")
+                break
+            }
+            if pr == 0 {
+                continue
+            }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                if !shouldStop() {
+                    logHandler(.warning, "FTP", "监听 Socket 状态异常，停止接收新连接")
+                }
+                break
+            }
+
             var clientAddr = sockaddr_in()
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr -> Int32 in
@@ -68,8 +118,25 @@ public final class FTPServer {
                 }
             }
             if clientFD < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                if err == EINTR || err == ECONNABORTED || err == EAGAIN { continue }
                 if shouldStop() { break }
+                if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
+                    logHandler(.warning, "FTP", "系统句柄或内存紧张 (errno=\(err))，暂缓接收新连接")
+                    Thread.sleep(forTimeInterval: 0.1)
+                    continue
+                }
+                logHandler(.error, "FTP", "accept 发生不可恢复错误 (errno=\(err))，退出监听")
+                break
+            }
+
+            guard tryAcquireSessionSlot() else {
+                let peer = SocketHelpers.getPeerAddress(fd: clientFD)
+                logHandler(.warning, "FTP", "并发连接已达上限(\(maxConnections))，拒绝来自 \(peer) 的连接")
+                if let busy = "421 Too many connections, please try again later.\r\n".data(using: .utf8) {
+                    try? SocketHelpers.writeAll(fd: clientFD, data: busy)
+                }
+                SocketHelpers.closeQuietly(clientFD)
                 continue
             }
 
@@ -83,7 +150,9 @@ public final class FTPServer {
                 uploadLimiter: uploadLimiter,
                 logHandler: logHandler
             )
-            sessionQueue.async {
+            // 使用受 maxConnections 限制的独立线程执行阻塞会话，避免占满 GCD 公共线程池
+            Thread.detachNewThread { [weak self] in
+                defer { self?.releaseSessionSlot() }
                 session.run()
             }
         }
@@ -105,12 +174,15 @@ private final class FTPSession {
     private var pendingUsername: String?
     private var isAuthenticated = false
     private var isAnonymous = false
+    private var authFailureCount = 0
+    private let maxAuthFailures = 6
     private var currentVirtualDir = "/"
     private var restartOffset: UInt64 = 0
     private var renameFromPath: ResolvedJailPath?
 
-    // 数据通道状态（PASV/EPSV 或 PORT）
+    // 数据通道与跨线程断开状态（唯一 close 权归会话线程，跨线程仅 shutdown）
     private let dataLock = NSLock()
+    private var isForceDisconnected = false
     private var passiveListenerFD: Int32 = -1
     private var activeTargetHost: String?
     private var activeTargetPort: UInt16?
@@ -169,9 +241,23 @@ private final class FTPSession {
     }
 
     private func forceDisconnect() {
-        closePassiveListener()
-        closeActiveDataFD()
-        SocketHelpers.closeQuietly(controlFD)
+        dataLock.lock()
+        isForceDisconnected = true
+        let pfd = passiveListenerFD
+        let dfd = activeDataFD
+        dataLock.unlock()
+
+        // 仅执行 shutdown 唤醒阻塞中的 I/O，不跨线程 close，避免复用后误关他人 FD
+        SocketHelpers.shutdownOnly(pfd)
+        SocketHelpers.shutdownOnly(dfd)
+        SocketHelpers.shutdownOnly(controlFD)
+    }
+
+    private func isDisconnected() -> Bool {
+        dataLock.lock()
+        let v = isForceDisconnected
+        dataLock.unlock()
+        return v
     }
 
     private func parseCommand(_ line: String) -> (String, String) {
@@ -316,14 +402,20 @@ private final class FTPSession {
             logHandler(.info, "FTP", "\(remoteAddress) 匿名登录成功")
             return sendReply("230 Anonymous login successful.")
         }
-        if user == config.username && password == config.password {
+        if ConstantTime.equals(user, config.username) && ConstantTime.equals(password, config.password) {
             isAuthenticated = true
             isAnonymous = false
             tracker.updateUsername(id: sessionID, username: user)
             logHandler(.info, "FTP", "\(remoteAddress) 用户 \(user) 登录成功")
             return sendReply("230 Login successful.")
         }
-        logHandler(.warning, "FTP", "\(remoteAddress) 用户 \(user) 登录失败（账密错误）")
+        authFailureCount += 1
+        logHandler(.warning, "FTP", "\(remoteAddress) 用户 \(user) 登录失败（账密错误，第 \(authFailureCount) 次）")
+        Thread.sleep(forTimeInterval: 0.3)
+        if authFailureCount >= maxAuthFailures {
+            sendReply("421 Too many failed login attempts.")
+            return false
+        }
         return sendReply("530 Login incorrect.")
     }
 
@@ -358,11 +450,7 @@ private final class FTPSession {
               let modDate = attrs[.modificationDate] as? Date else {
             return sendReply("550 Could not get file modification time.")
         }
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        fmt.dateFormat = "yyyyMMddHHmmss"
-        return sendReply("213 \(fmt.string(from: modDate))")
+        return sendReply("213 \(FileSystemJail.formatUTCCompactTimestamp(modDate))")
     }
 
     private func handleMLST(_ arg: String) -> Bool {
@@ -387,8 +475,9 @@ private final class FTPSession {
 
         if startPort >= 1024 && endPort >= startPort {
             let count = Int(endPort - startPort) + 1
+            let maxAttempts = min(count, 128)
             let randomStart = Int.random(in: 0..<count)
-            for offset in 0..<count {
+            for offset in 0..<maxAttempts {
                 let candidate = startPort + UInt16((randomStart + offset) % count)
                 if let (fd, actual) = try? SocketHelpers.bindTCPListener(host: bindHost, port: candidate, backlog: 1) {
                     dataLock.lock()
@@ -439,8 +528,18 @@ private final class FTPSession {
         guard parts.count == 6 else {
             return sendReply("501 Syntax error in PORT command.")
         }
-        activeTargetHost = "\(parts[0]).\(parts[1]).\(parts[2]).\(parts[3])"
-        activeTargetPort = (UInt16(parts[4]) << 8) | UInt16(parts[5])
+        let targetHost = "\(parts[0]).\(parts[1]).\(parts[2]).\(parts[3])"
+        let targetPort = (UInt16(parts[4]) << 8) | UInt16(parts[5])
+        // P1-2: 防止 FTP Bounce (SSRF) 攻击，PORT 目标 IP 必须与当前控制连接对端 IP 一致
+        guard let peerIP = SocketHelpers.getPeerIPv4Address(fd: controlFD), peerIP == targetHost else {
+            logHandler(.warning, "FTP", "拒绝异常 PORT 请求 \(targetHost):\(targetPort)（与来源 \(remoteAddress) 不匹配）")
+            return sendReply("504 PORT target IP must match control connection IP.")
+        }
+        guard targetPort >= 1024 else {
+            return sendReply("504 PORT target port must be >= 1024.")
+        }
+        activeTargetHost = targetHost
+        activeTargetPort = targetPort
         return sendReply("200 PORT command successful.")
     }
 
@@ -452,44 +551,61 @@ private final class FTPSession {
 
         if pfd >= 0 {
             defer { SocketHelpers.closeQuietly(pfd) }
-            var pollItem = pollfd(fd: pfd, events: Int16(POLLIN), revents: 0)
-            let pr = poll(&pollItem, 1, 20_000)
-            guard pr > 0 else { return nil }
+            // 分段 poll（每 250ms 检查一次断开标志），确保踢人或停服能即时唤醒
+            var waitedMs = 0
+            var ready = false
+            while waitedMs < 20_000 {
+                if isDisconnected() { return nil }
+                var pollItem = pollfd(fd: pfd, events: Int16(POLLIN), revents: 0)
+                let pr = poll(&pollItem, 1, 250)
+                if pr < 0 {
+                    if errno == EINTR { continue }
+                    return nil
+                }
+                if pr > 0 {
+                    if (pollItem.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        return nil
+                    }
+                    ready = true
+                    break
+                }
+                waitedMs += 250
+            }
+            guard ready, !isDisconnected() else { return nil }
             let conn = accept(pfd, nil, nil)
             guard conn >= 0 else { return nil }
             SocketHelpers.configureClientSocket(conn, timeoutSeconds: 120)
             dataLock.lock()
-            activeDataFD = conn
+            let alreadyClosed = isForceDisconnected
+            if !alreadyClosed {
+                activeDataFD = conn
+            }
             dataLock.unlock()
+            if alreadyClosed {
+                SocketHelpers.closeQuietly(conn)
+                return nil
+            }
             return conn
         }
 
         if let host = activeTargetHost, let port = activeTargetPort {
             activeTargetHost = nil
             activeTargetPort = nil
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { return nil }
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
-            guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
-                close(fd)
-                return nil
-            }
-            let res = withUnsafePointer(to: &addr) { ptr -> Int32 in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            guard res == 0 else {
-                close(fd)
+            // 使用带 10 秒超时的非阻塞 connect，避免不可达 IP 阻塞线程 75 秒
+            guard let fd = SocketHelpers.connectWithTimeout(host: host, port: port, timeoutMs: 10_000) else {
                 return nil
             }
             SocketHelpers.configureClientSocket(fd, timeoutSeconds: 120)
             dataLock.lock()
-            activeDataFD = fd
+            let alreadyClosed = isForceDisconnected
+            if !alreadyClosed {
+                activeDataFD = fd
+            }
             dataLock.unlock()
+            if alreadyClosed {
+                SocketHelpers.closeQuietly(fd)
+                return nil
+            }
             return fd
         }
 
@@ -632,20 +748,27 @@ private final class FTPSession {
         let chunkSize = 64 * 1024
         var totalTransferred: UInt64 = 0
         do {
-            while true {
-                let chunk: Data = autoreleasepool {
-                    handle.readData(ofLength: chunkSize)
+            while !isDisconnected() {
+                guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                    break
                 }
-                if chunk.isEmpty { break }
-                downloadLimiter.consume(bytes: chunk.count)
+                downloadLimiter.consume(bytes: chunk.count) { [weak self] in
+                    self?.isDisconnected() ?? true
+                }
+                if isDisconnected() {
+                    throw SocketError.disconnected
+                }
                 try SocketHelpers.writeAll(fd: dataFD, data: chunk)
                 totalTransferred += UInt64(chunk.count)
                 tracker.recordBytesSent(id: sessionID, count: UInt64(chunk.count))
             }
+            if isDisconnected() {
+                throw SocketError.disconnected
+            }
             logHandler(.info, "FTP", "\(remoteAddress) 下载完成 \(resolved.virtualPath) (\(ByteFormatting.formatBytes(totalTransferred)))")
             return sendReply("226 Transfer complete.")
         } catch {
-            logHandler(.warning, "FTP", "\(remoteAddress) 下载中断 \(resolved.virtualPath)")
+            logHandler(.warning, "FTP", "\(remoteAddress) 下载中断 \(resolved.virtualPath)：\(error.localizedDescription)")
             return sendReply("426 Transfer aborted.")
         }
     }
@@ -654,9 +777,6 @@ private final class FTPSession {
         let offset = restartOffset
         restartOffset = 0
 
-        if isAnonymous && jail.permission == .readOnly {
-            return sendReply("550 Permission denied.")
-        }
         guard let resolved = jail.resolve(arg, relativeTo: currentVirtualDir) else {
             return sendReply("550 Access denied.")
         }
@@ -709,19 +829,30 @@ private final class FTPSession {
 
         var buf = [UInt8](repeating: 0, count: 64 * 1024)
         var totalReceived: UInt64 = 0
-        while true {
-            let n = recv(dataFD, &buf, buf.count, 0)
-            if n < 0 {
-                if errno == EINTR { continue }
-                logHandler(.warning, "FTP", "\(remoteAddress) 上传中断 \(resolved.virtualPath)")
-                return sendReply("426 Transfer aborted.")
+        do {
+            while !isDisconnected() {
+                let n = recv(dataFD, &buf, buf.count, 0)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    logHandler(.warning, "FTP", "\(remoteAddress) 上传中断 \(resolved.virtualPath)")
+                    return sendReply("426 Transfer aborted.")
+                }
+                if n == 0 { break }
+                uploadLimiter.consume(bytes: n) { [weak self] in
+                    self?.isDisconnected() ?? true
+                }
+                if isDisconnected() {
+                    logHandler(.warning, "FTP", "\(remoteAddress) 上传被强制中止 \(resolved.virtualPath)")
+                    return sendReply("426 Transfer aborted.")
+                }
+                let chunk = Data(bytes: buf, count: n)
+                try handle.write(contentsOf: chunk)
+                totalReceived += UInt64(n)
+                tracker.recordBytesReceived(id: sessionID, count: UInt64(n))
             }
-            if n == 0 { break }
-            uploadLimiter.consume(bytes: n)
-            let chunk = Data(bytes: buf, count: n)
-            handle.write(chunk)
-            totalReceived += UInt64(n)
-            tracker.recordBytesReceived(id: sessionID, count: UInt64(n))
+        } catch {
+            logHandler(.error, "FTP", "\(remoteAddress) 写入磁盘失败 \(resolved.virtualPath)：\(error.localizedDescription)")
+            return sendReply("451 Local file write error (disk full or I/O error).")
         }
 
         logHandler(.info, "FTP", "\(remoteAddress) 上传完成 \(resolved.virtualPath) (\(ByteFormatting.formatBytes(totalReceived)))")
@@ -755,9 +886,11 @@ private final class FTPSession {
             return sendReply("550 Access denied.")
         }
         do {
-            try FileManager.default.removeItem(at: resolved.realURL)
-            logHandler(.info, "FTP", "\(remoteAddress) 删除目录 \(resolved.virtualPath)")
+            try jail.removeEmptyDirectoryOnly(at: resolved.realURL)
+            logHandler(.info, "FTP", "\(remoteAddress) 删除空目录 \(resolved.virtualPath)")
             return sendReply("250 Directory removed.")
+        } catch JailRemovalError.notEmpty {
+            return sendReply("550 Directory not empty.")
         } catch {
             return sendReply("550 Remove directory failed.")
         }
@@ -772,9 +905,11 @@ private final class FTPSession {
             return sendReply("550 Access denied.")
         }
         do {
-            try FileManager.default.removeItem(at: resolved.realURL)
+            try jail.removeFileOnly(at: resolved.realURL)
             logHandler(.info, "FTP", "\(remoteAddress) 删除文件 \(resolved.virtualPath)")
             return sendReply("250 File deleted.")
+        } catch JailRemovalError.isDirectory {
+            return sendReply("550 Cannot delete directory with DELE; use RMD.")
         } catch {
             return sendReply("550 Delete failed.")
         }

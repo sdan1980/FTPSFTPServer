@@ -28,12 +28,15 @@ public final class BandwidthLimiter {
         lock.unlock()
     }
 
-    /// 消耗指定字节数令牌；若超出当前速率上限，则平滑休眠等待对应时长
-    public func consume(bytes: Int) {
+    /// 消耗指定字节数令牌；若超出当前速率上限，则平滑休眠等待对应时长。支持外部取消回调以快速响应踢人/停服。
+    public func consume(bytes: Int, shouldCancel: (() -> Bool)? = nil) {
         guard bytes > 0 else { return }
 
         var remaining = Double(bytes)
         while remaining > 0 {
+            if shouldCancel?() == true {
+                return
+            }
             var sleepDuration: TimeInterval = 0
 
             lock.lock()

@@ -16,6 +16,7 @@ public final class ServerCoordinator {
     private var sftpServer: SFTPServer?
     private var status: ServiceStatus = .stopped
     private var activeConfig: ServerConfig?
+    private var lifecycleGeneration: UInt64 = 0
 
     private let logLock = NSLock()
     private var logs: [LogEntry] = []
@@ -138,11 +139,18 @@ public final class ServerCoordinator {
         }
 
         stop()
-        setStatus(.starting)
+
+        stateLock.lock()
+        lifecycleGeneration &+= 1
+        let myGen = lifecycleGeneration
+        status = .starting
+        stateLock.unlock()
+        onStatusChanged?(.starting)
 
         // 在后台线程执行端口绑定（包含可能的管理员授权弹窗等待），避免阻塞主界面
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            var boundFDs: [UInt16: Int32] = [:]
             do {
                 let jail = try FileSystemJail(rootDirectory: config.rootDirectory, permission: config.permission)
 
@@ -155,7 +163,17 @@ public final class ServerCoordinator {
                 }
 
                 self.appendLog(.info, source: "系统", message: "正在准备启动服务，共享目录：\(jail.rootRealPath)，权限：\(config.permission.shortName)")
-                let boundFDs = try PrivilegedPortBinder.bindListeners(bindRequests)
+                boundFDs = try PrivilegedPortBinder.bindListeners(bindRequests)
+
+                // 严格校验生命周期代际：若绑定/授权期间用户已点击停止、退出或发起新一轮启动，立即释放全部 FD 退出
+                guard self.isCurrentGeneration(myGen) else {
+                    for fd in boundFDs.values {
+                        SocketHelpers.closeQuietly(fd)
+                    }
+                    self.appendLog(.info, source: "系统", message: "启动操作已在中途取消，已自动释放端口句柄")
+                    completion?(.failure(SocketError.privilegedBindFailed("启动已取消")))
+                    return
+                }
 
                 self.tracker.resetCounters()
                 self.updateSpeedLimits(
@@ -177,9 +195,7 @@ public final class ServerCoordinator {
                     ) { [weak self] level, src, msg in
                         self?.appendLog(level, source: src, message: msg)
                     }
-                    srv.start()
                     newFTP = srv
-                    self.appendLog(.info, source: "FTP", message: "FTP 服务已启动，监听 \(config.bindAddress):\(config.ftpPort)（被动端口 \(config.ftpPassivePortStart)-\(config.ftpPassivePortEnd)）")
                 }
 
                 if config.enableSFTP, let sftpFD = boundFDs[config.sftpPort] {
@@ -193,16 +209,33 @@ public final class ServerCoordinator {
                     ) { [weak self] level, src, msg in
                         self?.appendLog(level, source: src, message: msg)
                     }
-                    srv.start()
                     newSFTP = srv
-                    self.appendLog(.info, source: "SFTP", message: "SFTP 服务已启动，监听 \(config.bindAddress):\(config.sftpPort)")
                 }
 
+                // 在锁内二次确认代际后才原子提交并启动监听
                 self.stateLock.lock()
+                if self.lifecycleGeneration != myGen {
+                    self.stateLock.unlock()
+                    for fd in boundFDs.values {
+                        SocketHelpers.closeQuietly(fd)
+                    }
+                    completion?(.failure(SocketError.privilegedBindFailed("启动已取消")))
+                    return
+                }
                 self.ftpServer = newFTP
                 self.sftpServer = newSFTP
                 self.activeConfig = config
+                self.status = .running
                 self.stateLock.unlock()
+
+                if let ftp = newFTP {
+                    ftp.start()
+                    self.appendLog(.info, source: "FTP", message: "FTP 服务已启动，监听 \(config.bindAddress):\(config.ftpPort)（被动端口 \(config.ftpPassivePortStart)-\(config.ftpPassivePortEnd)）")
+                }
+                if let sftp = newSFTP {
+                    sftp.start()
+                    self.appendLog(.info, source: "SFTP", message: "SFTP 服务已启动，监听 \(config.bindAddress):\(config.sftpPort)")
+                }
 
                 if config.preventSleep {
                     self.sleepPreventer.start()
@@ -214,26 +247,46 @@ public final class ServerCoordinator {
                     )
                 }
 
-                self.setStatus(.running)
+                self.onStatusChanged?(.running)
                 completion?(.success(()))
             } catch {
-                self.appendLog(.error, source: "系统", message: "服务启动失败：\(error.localizedDescription)")
-                self.setStatus(.error(error.localizedDescription))
+                for fd in boundFDs.values {
+                    SocketHelpers.closeQuietly(fd)
+                }
+                if self.isCurrentGeneration(myGen) {
+                    self.appendLog(.error, source: "系统", message: "服务启动失败：\(error.localizedDescription)")
+                    self.setStatus(.error(error.localizedDescription))
+                }
                 completion?(.failure(error))
             }
         }
     }
 
+    public func republishBonjourIfRunning() {
+        stateLock.lock()
+        let running = (status == .running)
+        let currentCfg = activeConfig
+        stateLock.unlock()
+        guard running, let cfg = currentCfg, cfg.enableBonjour else { return }
+        bonjour.publish(
+            ftpPort: cfg.enableFTP ? cfg.ftpPort : nil,
+            sftpPort: cfg.enableSFTP ? cfg.sftpPort : nil
+        )
+    }
+
     public func stop() {
         stateLock.lock()
+        lifecycleGeneration &+= 1
         let ftp = ftpServer
         let sftp = sftpServer
         let wasRunning = (ftp != nil || sftp != nil)
         ftpServer = nil
         sftpServer = nil
         activeConfig = nil
+        status = .stopped
         stateLock.unlock()
 
+        PrivilegedPortBinder.cancelPendingAuthorization()
         ftp?.stop()
         sftp?.stop()
         tracker.disconnectAll()
@@ -243,7 +296,14 @@ public final class ServerCoordinator {
         if wasRunning {
             appendLog(.info, source: "系统", message: "所有文件服务已停止")
         }
-        setStatus(.stopped)
+        onStatusChanged?(.stopped)
+    }
+
+    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        stateLock.lock()
+        let match = (lifecycleGeneration == gen)
+        stateLock.unlock()
+        return match
     }
 
     private func setStatus(_ newStatus: ServiceStatus) {

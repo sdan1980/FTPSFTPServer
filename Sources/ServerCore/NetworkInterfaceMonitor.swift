@@ -4,24 +4,28 @@ import Network
 import SystemConfiguration
 
 public final class NetworkInterfaceMonitor {
-    private let pathMonitor = NWPathMonitor()
+    private var pathMonitor: NWPathMonitor?
     private let queue = DispatchQueue(label: "com.ftpsftpserver.netmonitor")
     private var onChange: (([NetworkInterfaceInfo]) -> Void)?
 
     public init() {}
 
     public func startMonitoring(onChange: @escaping ([NetworkInterfaceInfo]) -> Void) {
+        stopMonitoring()
         self.onChange = onChange
         onChange(Self.enumerateInterfaces())
-        pathMonitor.pathUpdateHandler = { [weak self] _ in
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
             let list = Self.enumerateInterfaces()
             self?.onChange?(list)
         }
-        pathMonitor.start(queue: queue)
+        monitor.start(queue: queue)
+        self.pathMonitor = monitor
     }
 
     public func stopMonitoring() {
-        pathMonitor.cancel()
+        pathMonitor?.cancel()
+        pathMonitor = nil
         onChange = nil
     }
 
@@ -158,11 +162,16 @@ public final class BonjourBroadcaster: NSObject, NetServiceDelegate {
     }
 
     public func stop() {
-        DispatchQueue.main.async {
+        let work = {
             self.ftpService?.stop()
             self.ftpService = nil
             self.sftpService?.stop()
             self.sftpService = nil
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
         }
     }
 }

@@ -1,14 +1,63 @@
 import AppKit
 import SwiftUI
+import Darwin
 import ServerCore
+
+/// 基于 flock 的单实例锁，防止同时打开多个应用副本抢占配置与端口
+final class SingleInstanceLock {
+    private var lockFD: Int32 = -1
+
+    func tryAcquire() -> Bool {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        let dir = appSupport.appendingPathComponent("FTPSFTPServer", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+        let lockPath = dir.appendingPathComponent("instance.lock").path
+
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return true }
+
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return false
+        }
+        self.lockFD = fd
+        return true
+    }
+
+    func release() {
+        if lockFD >= 0 {
+            flock(lockFD, LOCK_UN)
+            close(lockFD)
+            lockFD = -1
+        }
+    }
+
+    deinit {
+        release()
+    }
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var mainWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private let instanceLock = SingleInstanceLock()
     private let viewModel = AppViewModel()
+    private var isSystemPoweringOff = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if !instanceLock.tryAcquire() {
+            // 已有实例运行：唤起原实例并安静退出当前副本
+            if let bundleID = Bundle.main.bundleIdentifier {
+                let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                    .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+                others.first?.activate(options: [.activateIgnoringOtherApps])
+            }
+            NSApp.terminate(nil)
+            return
+        }
+
         setupMainMenu()
         setupStatusBar()
         setupMainWindow()
@@ -20,8 +69,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.popover?.performClose(nil)
             self?.showMainWindow()
         }
+        viewModel.onBeforeModalAlert = { [weak self] in
+            self?.popover?.performClose(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        // P1-3: 监听系统休眠唤醒与关机通知（关机时不弹确认框阻塞系统关机）
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleSystemDidWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleSystemWillPowerOff(_:)),
+            name: NSWorkspace.willPowerOffNotification,
+            object: nil
+        )
 
         showMainWindow()
+    }
+
+    @objc private func handleSystemDidWake(_ notification: Notification) {
+        viewModel.handleSystemWake()
+    }
+
+    @objc private func handleSystemWillPowerOff(_ notification: Notification) {
+        isSystemPoweringOff = true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // 系统关机/注销时不弹窗阻塞，直接优雅停止服务退出
+        if !isSystemPoweringOff && viewModel.shouldConfirmBeforeQuit() {
+            let active = viewModel.coordinator.tracker.activeCount()
+            popover?.performClose(nil)
+            NSApp.activate(ignoringOtherApps: true)
+
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "当前仍有 \(active) 个设备正在连接"
+            alert.informativeText = "退出应用将停止所有 FTP / SFTP 服务并中断正在传输的文件，确定要退出吗？"
+            alert.addButton(withTitle: "停止并退出")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() != .alertFirstButtonReturn {
+                return .terminateCancel
+            }
+        }
+        viewModel.coordinator.stop()
+        instanceLock.release()
+        return .terminateNow
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -32,7 +130,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         viewModel.coordinator.stop()
+        instanceLock.release()
     }
 
     // MARK: - 主窗口（关闭时保留菜单栏后台运行）
@@ -95,8 +195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if pop.isShown {
             pop.performClose(sender)
         } else {
+            // P1-4: 仅弹出菜单栏 Popover，不强行 NSApp.activate 抢占用户当前工作窗口焦点
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            NSApp.activate(ignoringOtherApps: true)
         }
     }
 

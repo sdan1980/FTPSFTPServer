@@ -310,3 +310,57 @@ public enum ByteFormatting {
         }
     }
 }
+
+/// 接入 URL 与命令构造器（P1-6：对用户名与密码做标准 Percent-Encoding，防止 @ : / # % 空格破坏 URL）
+public enum ConnectionURLBuilder {
+    private static let credentialAllowed: CharacterSet = {
+        var set = CharacterSet.urlUserAllowed
+        set.remove(charactersIn: "@:/?#%[]!$&'()*+,;=")
+        return set
+    }()
+
+    public static func encodeCredential(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: credentialAllowed) ?? raw
+    }
+
+    public static func ftpAddress(ip: String, port: UInt16, username: String, allowAnonymous: Bool) -> String {
+        if allowAnonymous {
+            return port == 21 ? "ftp://\(ip)" : "ftp://\(ip):\(port)"
+        }
+        let userPart = username.isEmpty ? "" : "\(encodeCredential(username))@"
+        return port == 21 ? "ftp://\(userPart)\(ip)" : "ftp://\(userPart)\(ip):\(port)"
+    }
+
+    public static func sftpAddress(ip: String, port: UInt16, username: String, allowAnonymous: Bool) -> String {
+        if allowAnonymous {
+            return port == 22 ? "sftp://\(ip)" : "sftp://\(ip):\(port)"
+        }
+        let userPart = username.isEmpty ? "" : "\(encodeCredential(username))@"
+        return port == 22 ? "sftp://\(userPart)\(ip)" : "sftp://\(userPart)\(ip):\(port)"
+    }
+
+    public static func sftpCommand(ip: String, port: UInt16, username: String, allowAnonymous: Bool) -> String {
+        if allowAnonymous {
+            return port == 22 ? "sftp \(ip)" : "sftp -P \(port) \(ip)"
+        }
+        let user = username.isEmpty ? "share" : username
+        return port == 22 ? "sftp \(user)@\(ip)" : "sftp -P \(port) \(user)@\(ip)"
+    }
+
+    public static func qrPayload(
+        ip: String,
+        port: UInt16,
+        proto: ServerProtocol,
+        username: String,
+        password: String,
+        allowAnonymous: Bool
+    ) -> String {
+        let scheme = (proto == .ftp) ? "ftp" : "sftp"
+        if allowAnonymous {
+            return "\(scheme)://\(ip):\(port)"
+        }
+        let u = encodeCredential(username)
+        let p = encodeCredential(password)
+        return "\(scheme)://\(u):\(p)@\(ip):\(port)"
+    }
+}

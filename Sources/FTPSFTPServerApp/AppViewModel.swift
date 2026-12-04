@@ -16,6 +16,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var uploadHistory: [Double] = Array(repeating: 0, count: 60)
     @Published public var logs: [LogEntry] = []
     @Published public var toastMessage: String? = nil
+    @Published public var boundInterfaceOfflineWarning: String? = nil
 
     // 端口文本绑定（避免输入过程中数字解析抖动）
     @Published public var ftpPortText: String
@@ -25,6 +26,7 @@ public final class AppViewModel: ObservableObject {
 
     public var onMenuBarNeedsUpdate: ((ServiceStatus, TrafficSnapshot) -> Void)?
     public var onOpenMainWindow: (() -> Void)?
+    public var onBeforeModalAlert: (() -> Void)?
 
     private var metricsTimer: Timer?
     private var toastWorkItem: DispatchWorkItem?
@@ -42,6 +44,16 @@ public final class AppViewModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.status = newStatus
+                if newStatus.isRunning {
+                    self.downloadHistory = Array(repeating: 0, count: 60)
+                    self.uploadHistory = Array(repeating: 0, count: 60)
+                    self.startMetricsTimer()
+                    self.evaluateBoundInterfaceHealth()
+                } else {
+                    self.stopMetricsTimer()
+                    self.snapshot = .empty
+                    self.boundInterfaceOfflineWarning = nil
+                }
                 self.onMenuBarNeedsUpdate?(newStatus, self.snapshot)
             }
         }
@@ -61,9 +73,12 @@ public final class AppViewModel: ObservableObject {
                 self?.applyInterfaces(list)
             }
         }
+    }
 
+    private func startMetricsTimer() {
+        stopMetricsTimer()
         metricsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
+            guard let self = self, self.status.isRunning else { return }
             let snap = self.coordinator.tracker.sampleSnapshot()
             self.snapshot = snap
             self.downloadHistory.append(snap.downloadSpeedBps)
@@ -78,6 +93,11 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
+    private func stopMetricsTimer() {
+        metricsTimer?.invalidate()
+        metricsTimer = nil
+    }
+
     deinit {
         metricsTimer?.invalidate()
         coordinator.networkMonitor.stopMonitoring()
@@ -85,6 +105,7 @@ public final class AppViewModel: ObservableObject {
 
     private func applyInterfaces(_ list: [NetworkInterfaceInfo]) {
         interfaces = list
+        evaluateBoundInterfaceHealth()
         if config.bindAddress != "0.0.0.0" {
             // 若已绑定单个网卡且该网卡仍然存在，则展示该网卡 IP
             if list.contains(where: { $0.ipAddress == config.bindAddress }) {
@@ -95,6 +116,31 @@ public final class AppViewModel: ObservableObject {
         if !list.contains(where: { $0.ipAddress == selectedDisplayIP }) {
             selectedDisplayIP = list.first?.ipAddress ?? "127.0.0.1"
         }
+    }
+
+    private func evaluateBoundInterfaceHealth() {
+        guard status.isRunning,
+              let activeBind = coordinator.currentActiveConfig()?.bindAddress,
+              activeBind != "0.0.0.0" else {
+            boundInterfaceOfflineWarning = nil
+            return
+        }
+        let stillAlive = interfaces.contains { $0.ipAddress == activeBind }
+        if !stillAlive {
+            let msg = "已绑定的单网卡地址 \(activeBind) 当前已离线或 IP 已变更，外部设备可能无法连入；请停止服务后重新选择网卡。"
+            if boundInterfaceOfflineWarning == nil {
+                coordinator.appendLog(.warning, source: "网络", message: msg)
+            }
+            boundInterfaceOfflineWarning = msg
+        } else {
+            boundInterfaceOfflineWarning = nil
+        }
+    }
+
+    public func handleSystemWake() {
+        coordinator.appendLog(.info, source: "系统", message: "检测到系统从休眠唤醒，正在刷新本机网卡与局域网广播状态")
+        applyInterfaces(NetworkInterfaceMonitor.enumerateInterfaces())
+        coordinator.republishBonjourIfRunning()
     }
 
     public func refreshInterfaces() {
@@ -248,6 +294,7 @@ public final class AppViewModel: ObservableObject {
     public func requestStopServer() {
         let active = coordinator.tracker.activeCount()
         if active > 0 {
+            onBeforeModalAlert?()
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "当前仍有 \(active) 个活跃连接"
@@ -270,20 +317,12 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
+    public func shouldConfirmBeforeQuit() -> Bool {
+        return status.isRunning && coordinator.tracker.activeCount() > 0
+    }
+
     public func requestQuitApp() {
-        let active = coordinator.tracker.activeCount()
-        if status.isRunning && active > 0 {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "当前仍有 \(active) 个设备正在连接"
-            alert.informativeText = "退出应用将停止所有 FTP / SFTP 服务并中断正在传输的文件，确定要退出吗？"
-            alert.addButton(withTitle: "停止并退出")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() != .alertFirstButtonReturn {
-                return
-            }
-        }
-        coordinator.stop()
+        // 统一走 NSApp.terminate -> AppDelegate.applicationShouldTerminate，确保所有退出入口逻辑一致
         NSApp.terminate(nil)
     }
 
@@ -297,47 +336,54 @@ public final class AppViewModel: ObservableObject {
         logs.removeAll()
     }
 
-    // MARK: - 接入地址构造与剪贴板
+    // MARK: - 接入地址构造与剪贴板（实时跟随端口输入框变化并做标准 URL 编码）
+
+    private var effectiveFTPPort: UInt16 {
+        parsedPort(ftpPortText, fallback: config.ftpPort)
+    }
+
+    private var effectiveSFTPPort: UInt16 {
+        parsedPort(sftpPortText, fallback: config.sftpPort)
+    }
 
     public func ftpAddress(ip: String) -> String {
-        let port = config.ftpPort
-        if config.ftpAllowAnonymous {
-            return port == 21 ? "ftp://\(ip)" : "ftp://\(ip):\(port)"
-        }
-        let userPart = config.username.isEmpty ? "" : "\(config.username)@"
-        return port == 21 ? "ftp://\(userPart)\(ip)" : "ftp://\(userPart)\(ip):\(port)"
+        ConnectionURLBuilder.ftpAddress(
+            ip: ip,
+            port: effectiveFTPPort,
+            username: config.username,
+            allowAnonymous: config.ftpAllowAnonymous
+        )
     }
 
     public func sftpAddress(ip: String) -> String {
-        let port = config.sftpPort
-        if config.sftpAllowAnonymous {
-            return port == 22 ? "sftp://\(ip)" : "sftp://\(ip):\(port)"
-        }
-        let userPart = config.username.isEmpty ? "" : "\(config.username)@"
-        return port == 22 ? "sftp://\(userPart)\(ip)" : "sftp://\(userPart)\(ip):\(port)"
+        ConnectionURLBuilder.sftpAddress(
+            ip: ip,
+            port: effectiveSFTPPort,
+            username: config.username,
+            allowAnonymous: config.sftpAllowAnonymous
+        )
     }
 
     public func sftpCommand(ip: String) -> String {
-        if config.sftpAllowAnonymous {
-            return config.sftpPort == 22 ? "sftp \(ip)" : "sftp -P \(config.sftpPort) \(ip)"
-        }
-        let user = config.username.isEmpty ? "share" : config.username
-        return config.sftpPort == 22 ? "sftp \(user)@\(ip)" : "sftp -P \(config.sftpPort) \(user)@\(ip)"
+        ConnectionURLBuilder.sftpCommand(
+            ip: ip,
+            port: effectiveSFTPPort,
+            username: config.username,
+            allowAnonymous: config.sftpAllowAnonymous
+        )
     }
 
     public func qrPayload(ip: String, proto: ServerProtocol) -> String {
-        switch proto {
-        case .ftp:
-            if config.ftpAllowAnonymous {
-                return "ftp://\(ip):\(config.ftpPort)"
-            }
-            return "ftp://\(config.username):\(config.password)@\(ip):\(config.ftpPort)"
-        case .sftp:
-            if config.sftpAllowAnonymous {
-                return "sftp://\(ip):\(config.sftpPort)"
-            }
-            return "sftp://\(config.username):\(config.password)@\(ip):\(config.sftpPort)"
-        }
+        let port = (proto == .ftp) ? effectiveFTPPort : effectiveSFTPPort
+        let anon = (proto == .ftp) ? config.ftpAllowAnonymous : config.sftpAllowAnonymous
+        return ConnectionURLBuilder.qrPayload(
+            ip: ip,
+            port: port,
+            proto: proto,
+            username: config.username,
+            password: config.password,
+            allowAnonymous: anon
+        )
     }
 
     public func copyToClipboard(_ text: String, label: String) {

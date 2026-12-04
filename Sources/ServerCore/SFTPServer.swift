@@ -9,15 +9,17 @@ public final class SFTPServer {
     private let tracker: TrafficTracker
     private let downloadLimiter: BandwidthLimiter
     private let uploadLimiter: BandwidthLimiter
+    private let maxConnections: Int
     private let hostKey: Curve25519.Signing.PrivateKey
     private let authorizedKeys: [Data]
     private let logHandler: (LogLevel, String, String) -> Void
 
     private let acceptQueue = DispatchQueue(label: "com.ftpsftpserver.sftp.accept")
-    private let sessionQueue = DispatchQueue(label: "com.ftpsftpserver.sftp.sessions", attributes: .concurrent)
 
     private let stateLock = NSLock()
     private var isStopped = false
+    private var listenerClosed = false
+    private var activeSessionCount = 0
 
     public init(
         listenerFD: Int32,
@@ -26,7 +28,8 @@ public final class SFTPServer {
         tracker: TrafficTracker,
         downloadLimiter: BandwidthLimiter = BandwidthLimiter(bytesPerSecond: 0),
         uploadLimiter: BandwidthLimiter = BandwidthLimiter(bytesPerSecond: 0),
-        hostKey: Curve25519.Signing.PrivateKey = SSHHostKeyStore.loadOrGenerateEd25519HostKey(),
+        maxConnections: Int = 64,
+        hostKey: Curve25519.Signing.PrivateKey? = nil,
         logHandler: @escaping (LogLevel, String, String) -> Void
     ) {
         self.listenerFD = listenerFD
@@ -35,7 +38,10 @@ public final class SFTPServer {
         self.tracker = tracker
         self.downloadLimiter = downloadLimiter
         self.uploadLimiter = uploadLimiter
-        self.hostKey = hostKey
+        self.maxConnections = max(1, maxConnections)
+        self.hostKey = hostKey ?? SSHHostKeyStore.loadOrGenerateEd25519HostKey { warn in
+            logHandler(.warning, "SFTP", warn)
+        }
         self.authorizedKeys = SSHHostKeyStore.parseAuthorizedEd25519Keys(config.authorizedPublicKeys)
         self.logHandler = logHandler
     }
@@ -54,7 +60,18 @@ public final class SFTPServer {
         }
         isStopped = true
         stateLock.unlock()
-        SocketHelpers.closeQuietly(listenerFD)
+        // 仅 shutdown 唤醒 accept，唯一 close 归 acceptLoop 的 defer
+        SocketHelpers.shutdownOnly(listenerFD)
+    }
+
+    private func closeListenerOnce() {
+        stateLock.lock()
+        let shouldClose = !listenerClosed
+        listenerClosed = true
+        stateLock.unlock()
+        if shouldClose {
+            SocketHelpers.closeQuietly(listenerFD)
+        }
     }
 
     private func shouldStop() -> Bool {
@@ -64,8 +81,43 @@ public final class SFTPServer {
         return v
     }
 
+    private func tryAcquireSessionSlot() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if activeSessionCount >= maxConnections {
+            return false
+        }
+        activeSessionCount += 1
+        return true
+    }
+
+    private func releaseSessionSlot() {
+        stateLock.lock()
+        activeSessionCount = max(0, activeSessionCount - 1)
+        stateLock.unlock()
+    }
+
     private func acceptLoop() {
+        defer { closeListenerOnce() }
         while !shouldStop() {
+            var pfd = pollfd(fd: listenerFD, events: Int16(POLLIN), revents: 0)
+            let pr = poll(&pfd, 1, 500)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                if shouldStop() { break }
+                logHandler(.error, "SFTP", "监听 poll 异常 (errno=\(errno))，退出监听循环")
+                break
+            }
+            if pr == 0 {
+                continue
+            }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                if !shouldStop() {
+                    logHandler(.warning, "SFTP", "监听 Socket 状态异常，停止接收新连接")
+                }
+                break
+            }
+
             var clientAddr = sockaddr_in()
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr -> Int32 in
@@ -74,8 +126,22 @@ public final class SFTPServer {
                 }
             }
             if clientFD < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                if err == EINTR || err == ECONNABORTED || err == EAGAIN { continue }
                 if shouldStop() { break }
+                if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
+                    logHandler(.warning, "SFTP", "系统句柄或内存紧张 (errno=\(err))，暂缓接收新连接")
+                    Thread.sleep(forTimeInterval: 0.1)
+                    continue
+                }
+                logHandler(.error, "SFTP", "accept 发生不可恢复错误 (errno=\(err))，退出监听")
+                break
+            }
+
+            guard tryAcquireSessionSlot() else {
+                let peer = SocketHelpers.getPeerAddress(fd: clientFD)
+                logHandler(.warning, "SFTP", "并发连接已达上限(\(maxConnections))，拒绝来自 \(peer) 的连接")
+                SocketHelpers.closeQuietly(clientFD)
                 continue
             }
 
@@ -91,7 +157,8 @@ public final class SFTPServer {
                 authorizedKeys: authorizedKeys,
                 logHandler: logHandler
             )
-            sessionQueue.async {
+            Thread.detachNewThread { [weak self] in
+                defer { self?.releaseSessionSlot() }
                 session.run()
             }
         }
@@ -197,8 +264,10 @@ private final class SFTPSession {
 
     private let remoteAddress: String
     private var sessionIDTracker: UUID!
+    private let disconnectLock = NSLock()
+    private var isForceDisconnected = false
 
-    private let serverVersion = "SSH-2.0-FTPSFTPServer_1.0"
+    private let serverVersion = "SSH-2.0-FTPSFTPServer_1.2"
     private var clientVersion = ""
     private var sshSessionID: Data?
 
@@ -208,6 +277,11 @@ private final class SFTPSession {
     private var txCipher: SSHCipherState?
 
     private var authenticated = false
+    private var authFailureCount = 0
+    private let maxAuthFailures = 6
+    private let maxSFTPBufferBytes = 8 * 1024 * 1024
+    private let maxOpenHandles = 64
+
     private var channelOpen = false
     private let localChannelID: UInt32 = 0
     private var remoteChannelID: UInt32 = 0
@@ -221,7 +295,7 @@ private final class SFTPSession {
     private var nextHandleID: UInt64 = 1
 
     private enum OpenHandle {
-        case file(handle: FileHandle, url: URL, virtualPath: String, writable: Bool)
+        case file(handle: FileHandle, url: URL, virtualPath: String, writable: Bool, appendOnly: Bool)
         case directory(entries: [(name: String, url: URL)], cursor: Int)
     }
     private var openHandles: [String: OpenHandle] = [:]
@@ -254,9 +328,7 @@ private final class SFTPSession {
             protocolType: .sftp,
             remoteAddress: remoteAddress
         ) { [weak self] in
-            if let fd = self?.fd {
-                SocketHelpers.closeQuietly(fd)
-            }
+            self?.forceDisconnect()
         }
         logHandler(.info, "SFTP", "新连接来自 \(remoteAddress)")
 
@@ -278,9 +350,24 @@ private final class SFTPSession {
         }
     }
 
+    private func forceDisconnect() {
+        disconnectLock.lock()
+        isForceDisconnected = true
+        disconnectLock.unlock()
+        // 仅 shutdown 唤醒阻塞中的读写，绝不跨线程 close(fd)
+        SocketHelpers.shutdownOnly(fd)
+    }
+
+    private func isDisconnected() -> Bool {
+        disconnectLock.lock()
+        let v = isForceDisconnected
+        disconnectLock.unlock()
+        return v
+    }
+
     private func closeAllHandles() {
         for (_, h) in openHandles {
-            if case .file(let fh, _, _, _) = h {
+            if case .file(let fh, _, _, _, _) = h {
                 try? fh.close()
             }
         }
@@ -354,8 +441,8 @@ private final class SFTPSession {
                 let body = try SocketHelpers.readExact(fd: fd, count: Int(packetLen))
                 let padLen = Int(body[0])
                 let payloadLen = Int(packetLen) - 1 - padLen
-                guard payloadLen >= 0 else {
-                    throw SSHProtocolError.invalidPacket("padding 非法")
+                guard padLen >= 4, payloadLen >= 0 else {
+                    throw SSHProtocolError.invalidPacket("明文包 padding 非法: \(padLen)")
                 }
                 payload = body.subdata(in: 1..<(1 + payloadLen))
             }
@@ -695,6 +782,9 @@ private final class SFTPSession {
                 try sendPacket(w.data)
             }
 
+            guard sftpBuffer.count + chunk.count <= maxSFTPBufferBytes else {
+                throw SSHProtocolError.invalidPacket("SFTP 接收缓冲超过上限(\(maxSFTPBufferBytes) 字节)")
+            }
             sftpBuffer.append(chunk)
             try processSFTPBuffer()
             return true
@@ -771,7 +861,9 @@ private final class SFTPSession {
         if method == "password" {
             let changeReq = try r.readBool()
             let password = try r.readString()
-            if !changeReq && username == config.username && password == config.password {
+            if !changeReq
+                && ConstantTime.equals(username, config.username)
+                && ConstantTime.equals(password, config.password) {
                 authenticated = true
                 tracker.updateUsername(id: sessionIDTracker, username: username)
                 logHandler(.info, "SFTP", "\(remoteAddress) 用户 \(username) 密码登录成功")
@@ -779,7 +871,7 @@ private final class SFTPSession {
                 return
             }
             logHandler(.warning, "SFTP", "\(remoteAddress) 用户 \(username) 密码认证失败")
-            try sendUserauthFailure(methods: allowedMethods)
+            try recordAuthFailureAndReply(methods: allowedMethods)
             return
         }
 
@@ -817,7 +909,7 @@ private final class SFTPSession {
                   let sigRaw = try? sr.readData(),
                   let sid = sshSessionID,
                   let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: pubRaw) else {
-                try sendUserauthFailure(methods: allowedMethods)
+                try recordAuthFailureAndReply(methods: allowedMethods)
                 return
             }
 
@@ -839,9 +931,21 @@ private final class SFTPSession {
                 return
             }
             logHandler(.warning, "SFTP", "\(remoteAddress) 用户 \(username) SSH 公钥签名验证失败")
+            try recordAuthFailureAndReply(methods: allowedMethods)
+            return
         }
 
         try sendUserauthFailure(methods: allowedMethods)
+    }
+
+    private func recordAuthFailureAndReply(methods: [String]) throws {
+        authFailureCount += 1
+        Thread.sleep(forTimeInterval: 0.3)
+        if authFailureCount >= maxAuthFailures {
+            logHandler(.warning, "SFTP", "\(remoteAddress) 连续认证失败 \(authFailureCount) 次，强制断开连接")
+            throw SSHProtocolError.authFailed
+        }
+        try sendUserauthFailure(methods: methods)
     }
 
     private func sendUserauthFailure(methods: [String]) throws {
@@ -862,8 +966,13 @@ private final class SFTPSession {
 
         var offset = 0
         while offset < full.count {
+            var waitIterations = 0
             while remoteWindowSize == 0 {
-                // 等待客户端发送 WINDOW_ADJUST，同时缓存可能并发到达的 CHANNEL_DATA
+                waitIterations += 1
+                if waitIterations > 1024 || isDisconnected() {
+                    throw SocketError.disconnected
+                }
+                // 等待客户端发送 WINDOW_ADJUST，同时缓存可能并发到达的 CHANNEL_DATA（带上限防护）
                 let pkt = try readPacket()
                 var r = SSHReader(pkt)
                 let msgType = try r.readByte()
@@ -874,8 +983,11 @@ private final class SFTPSession {
                 } else if msgType == SSHMsg.channelData {
                     _ = try r.readUInt32()
                     let incoming = try r.readData()
+                    guard sftpBuffer.count + incoming.count <= maxSFTPBufferBytes else {
+                        throw SSHProtocolError.invalidPacket("等待窗口期间 SFTP 接收缓冲超限")
+                    }
                     sftpBuffer.append(incoming)
-                } else if msgType == SSHMsg.channelClose {
+                } else if msgType == SSHMsg.channelClose || msgType == SSHMsg.channelEOF {
                     throw SocketError.disconnected
                 } else if msgType == SSHMsg.kexInit {
                     try performKeyExchange(preReadClientKexInit: pkt)
@@ -970,7 +1082,7 @@ private final class SFTPSession {
 
         case SFTPPacketType.fstat:
             let handleKey = try r.readString()
-            guard case .file(_, let url, _, _) = openHandles[handleKey] else {
+            guard case .file(_, let url, _, _, _) = openHandles[handleKey] else {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Invalid handle")
                 return
             }
@@ -996,15 +1108,21 @@ private final class SFTPSession {
                 includingPropertiesForKeys: nil,
                 options: []
             )) ?? []
+            let parentURL = resolved.virtualPath == "/"
+                ? resolved.realURL
+                : resolved.realURL.deletingLastPathComponent()
             var entries: [(name: String, url: URL)] = [
                 (".", resolved.realURL),
-                ("..", resolved.realURL)
+                ("..", parentURL)
             ]
             for u in urls.sorted(by: { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }) {
                 if u.lastPathComponent == ".DS_Store" { continue }
                 entries.append((u.lastPathComponent, u))
             }
-            let handleKey = allocateHandle(.directory(entries: entries, cursor: 0))
+            guard let handleKey = allocateHandle(.directory(entries: entries, cursor: 0)) else {
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Too many open handles")
+                return
+            }
             var w = SSHWriter()
             w.writeByte(SFTPPacketType.handle)
             w.writeUInt32(requestID)
@@ -1044,20 +1162,22 @@ private final class SFTPSession {
             let handleKey = try r.readString()
             let offset = try r.readUInt64()
             let reqLen = Int(min(try r.readUInt32(), 65536))
-            guard case .file(let fh, let url, _, _) = openHandles[handleKey] else {
+            guard case .file(let fh, let url, _, _, _) = openHandles[handleKey] else {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Invalid file handle")
                 return
             }
             do {
                 try fh.seek(toOffset: offset)
-                let chunk: Data = autoreleasepool {
-                    fh.readData(ofLength: reqLen)
-                }
-                if chunk.isEmpty {
+                guard let chunk = try fh.read(upToCount: reqLen), !chunk.isEmpty else {
                     try sendSFTPStatus(id: requestID, code: SFTPStatusCode.eof, msg: "EOF")
                     return
                 }
-                downloadLimiter.consume(bytes: chunk.count)
+                downloadLimiter.consume(bytes: chunk.count) { [weak self] in
+                    self?.isDisconnected() ?? true
+                }
+                if isDisconnected() {
+                    throw SocketError.disconnected
+                }
                 tracker.updateCurrentFile(id: sessionIDTracker, file: "↓ \(url.lastPathComponent)")
                 tracker.recordBytesSent(id: sessionIDTracker, count: UInt64(chunk.count))
 
@@ -1066,6 +1186,8 @@ private final class SFTPSession {
                 w.writeUInt32(requestID)
                 w.writeData(chunk)
                 try sendSFTPPacket(w.data)
+            } catch let sockErr as SocketError {
+                throw sockErr
             } catch {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Read error")
             }
@@ -1074,7 +1196,7 @@ private final class SFTPSession {
             let handleKey = try r.readString()
             let offset = try r.readUInt64()
             let payload = try r.readData()
-            guard case .file(let fh, let url, _, let writable) = openHandles[handleKey] else {
+            guard case .file(let fh, let url, _, let writable, let appendOnly) = openHandles[handleKey] else {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Invalid file handle")
                 return
             }
@@ -1083,12 +1205,23 @@ private final class SFTPSession {
                 return
             }
             do {
-                uploadLimiter.consume(bytes: payload.count)
-                try fh.seek(toOffset: offset)
-                fh.write(payload)
+                uploadLimiter.consume(bytes: payload.count) { [weak self] in
+                    self?.isDisconnected() ?? true
+                }
+                if isDisconnected() {
+                    throw SocketError.disconnected
+                }
+                if appendOnly {
+                    _ = try fh.seekToEnd()
+                } else {
+                    try fh.seek(toOffset: offset)
+                }
+                try fh.write(contentsOf: payload)
                 tracker.updateCurrentFile(id: sessionIDTracker, file: "↑ \(url.lastPathComponent)")
                 tracker.recordBytesReceived(id: sessionIDTracker, count: UInt64(payload.count))
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.ok, msg: "OK")
+            } catch let sockErr as SocketError {
+                throw sockErr
             } catch {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Write error")
             }
@@ -1096,7 +1229,7 @@ private final class SFTPSession {
         case SFTPPacketType.close:
             let handleKey = try r.readString()
             if let removed = openHandles.removeValue(forKey: handleKey) {
-                if case .file(let fh, _, let vpath, let writable) = removed {
+                if case .file(let fh, _, let vpath, let writable, _) = removed {
                     try? fh.close()
                     logHandler(.info, "SFTP", "\(remoteAddress) 关闭文件 \(vpath) (\(writable ? "写入" : "读取"))")
                 }
@@ -1124,7 +1257,7 @@ private final class SFTPSession {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Create directory failed")
             }
 
-        case SFTPPacketType.remove, SFTPPacketType.rmdir:
+        case SFTPPacketType.remove:
             let path = try r.readString()
             guard jail.canDeleteOrRename else {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.permissionDenied, msg: "Permission denied")
@@ -1135,11 +1268,33 @@ private final class SFTPSession {
                 return
             }
             do {
-                try FileManager.default.removeItem(at: resolved.realURL)
-                logHandler(.info, "SFTP", "\(remoteAddress) 删除 \(resolved.virtualPath)")
+                try jail.removeFileOnly(at: resolved.realURL)
+                logHandler(.info, "SFTP", "\(remoteAddress) 删除文件 \(resolved.virtualPath)")
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.ok, msg: "OK")
+            } catch JailRemovalError.notFound {
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.noSuchFile, msg: "No such file")
             } catch {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Delete failed")
+            }
+
+        case SFTPPacketType.rmdir:
+            let path = try r.readString()
+            guard jail.canDeleteOrRename else {
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.permissionDenied, msg: "Permission denied")
+                return
+            }
+            guard let resolved = jail.resolve(path, relativeTo: "/"), resolved.virtualPath != "/" else {
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.permissionDenied, msg: "Access denied")
+                return
+            }
+            do {
+                try jail.removeEmptyDirectoryOnly(at: resolved.realURL)
+                logHandler(.info, "SFTP", "\(remoteAddress) 删除空目录 \(resolved.virtualPath)")
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.ok, msg: "OK")
+            } catch JailRemovalError.notFound {
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.noSuchFile, msg: "No such directory")
+            } catch {
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Remove directory failed")
             }
 
         case SFTPPacketType.rename:
@@ -1213,10 +1368,15 @@ private final class SFTPSession {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Cannot open file for writing")
                 return
             }
+            let appendOnly = (pflags & SFTPOpenFlags.append) != 0
             if (pflags & SFTPOpenFlags.trunc) != 0 {
                 try? fh.truncate(atOffset: 0)
             }
-            let key = allocateHandle(.file(handle: fh, url: resolved.realURL, virtualPath: resolved.virtualPath, writable: true))
+            guard let key = allocateHandle(.file(handle: fh, url: resolved.realURL, virtualPath: resolved.virtualPath, writable: true, appendOnly: appendOnly)) else {
+                try? fh.close()
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Too many open handles")
+                return
+            }
             logHandler(.info, "SFTP", "\(remoteAddress) 打开写入 \(resolved.virtualPath)")
             var w = SSHWriter()
             w.writeByte(SFTPPacketType.handle)
@@ -1233,7 +1393,11 @@ private final class SFTPSession {
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.permissionDenied, msg: "Cannot open file")
                 return
             }
-            let key = allocateHandle(.file(handle: fh, url: resolved.realURL, virtualPath: resolved.virtualPath, writable: false))
+            guard let key = allocateHandle(.file(handle: fh, url: resolved.realURL, virtualPath: resolved.virtualPath, writable: false, appendOnly: false)) else {
+                try? fh.close()
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Too many open handles")
+                return
+            }
             logHandler(.info, "SFTP", "\(remoteAddress) 打开读取 \(resolved.virtualPath)")
             var w = SSHWriter()
             w.writeByte(SFTPPacketType.handle)
@@ -1243,7 +1407,10 @@ private final class SFTPSession {
         }
     }
 
-    private func allocateHandle(_ handle: OpenHandle) -> String {
+    private func allocateHandle(_ handle: OpenHandle) -> String? {
+        guard openHandles.count < maxOpenHandles else {
+            return nil
+        }
         let key = "h\(nextHandleID)"
         nextHandleID += 1
         openHandles[key] = handle

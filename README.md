@@ -67,7 +67,7 @@ chmod +x scripts/build-app.sh scripts/build-dmg.sh
 ./scripts/build-dmg.sh
 ```
 
-> 推送 `v*` 标签（如 `git tag v1.1.0 && git push --tags`）后，[.github/workflows/release.yml](.github/workflows/release.yml) 会自动在 macOS Runner 上编译 **Universal Binary（Apple Silicon + Intel）** 并上传 `.dmg` 与 `.zip` 到 GitHub Releases。
+> 推送 `v*` 标签（如 `git tag v1.2.0 && git push --tags`）后，[.github/workflows/release.yml](.github/workflows/release.yml) 会自动在 macOS Runner 上编译 **Universal Binary（Apple Silicon + Intel）** 并上传 `.dmg` 与 `.zip` 到 GitHub Releases。
 
 ---
 

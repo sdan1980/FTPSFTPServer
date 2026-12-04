@@ -1,8 +1,29 @@
 import Foundation
+import Darwin
 
 public struct ResolvedJailPath {
     public let virtualPath: String
     public let realURL: URL
+}
+
+public enum JailRemovalError: LocalizedError {
+    case isDirectory
+    case notDirectory
+    case notEmpty
+    case notFound
+    case permissionDenied
+    case systemError(Int32)
+
+    public var errorDescription: String? {
+        switch self {
+        case .isDirectory: return "目标是目录，不能作为文件删除"
+        case .notDirectory: return "目标不是目录"
+        case .notEmpty: return "目录非空，禁止直接删除"
+        case .notFound: return "目标不存在"
+        case .permissionDenied: return "权限不足"
+        case .systemError(let err): return String(cString: strerror(err))
+        }
+    }
 }
 
 public final class FileSystemJail {
@@ -52,7 +73,7 @@ public final class FileSystemJail {
         permission == .readWrite
     }
 
-    // MARK: - 虚拟路径规范化与越权防护
+    // MARK: - 虚拟路径规范化与越权防护（含悬空软链接拦截）
 
     public func normalizeVirtualPath(_ path: String, relativeTo currentVirtualDir: String = "/") -> String {
         let combined: String
@@ -80,45 +101,102 @@ public final class FileSystemJail {
         return parts.isEmpty ? "/" : "/" + parts.joined(separator: "/")
     }
 
-    /// 将客户端传入的路径安全映射到真实文件系统路径，拦截任何 ../ 或软链接逃逸。
+    /// 将客户端传入的路径安全映射到真实文件系统路径：
+    /// 逐级使用 lstat 检查每一段路径，彻底拦截 ../ 穿越、越界软链接与悬空软链接（dangling symlink）。
     public func resolve(_ rawPath: String, relativeTo currentVirtualDir: String = "/") -> ResolvedJailPath? {
-        let normalizedVirtual = normalizeVirtualPath(rawPath, relativeTo: currentVirtualDir)
-        let relativePart = normalizedVirtual == "/" ? "" : String(normalizedVirtual.dropFirst())
-        let candidateURL = relativePart.isEmpty
-            ? rootURL
-            : rootURL.appendingPathComponent(relativePart).standardizedFileURL
+        // 拒绝包含 NUL 字节的畸形路径
+        if rawPath.contains("\0") {
+            return nil
+        }
 
-        if FileManager.default.fileExists(atPath: candidateURL.path) {
-            let realTarget = candidateURL.resolvingSymlinksInPath().standardizedFileURL
-            guard isInsideRoot(realTarget.path) else {
-                return nil
+        let normalizedVirtual = normalizeVirtualPath(rawPath, relativeTo: currentVirtualDir)
+        if normalizedVirtual == "/" {
+            return ResolvedJailPath(virtualPath: "/", realURL: rootURL)
+        }
+
+        let components = normalizedVirtual.dropFirst().split(separator: "/").map { String($0) }
+        var currentURL = rootURL
+        var missingMode = false
+
+        for comp in components {
+            let nextURL = currentURL.appendingPathComponent(comp)
+            if missingMode {
+                currentURL = nextURL
+                continue
             }
-            return ResolvedJailPath(virtualPath: normalizedVirtual, realURL: realTarget)
-        } else {
-            // 文件尚未创建时，向上查找最近存在的父目录并验证其真实路径不越界
-            var probe = candidateURL.deletingLastPathComponent()
-            var missingTail: [String] = [candidateURL.lastPathComponent]
-            while !FileManager.default.fileExists(atPath: probe.path) {
-                let name = probe.lastPathComponent
-                let parent = probe.deletingLastPathComponent()
-                if parent.path == probe.path {
-                    return nil
+
+            var lst = stat()
+            let lres = lstat(nextURL.path, &lst)
+            if lres == 0 {
+                let isSymlink = (lst.st_mode & S_IFMT) == S_IFLNK
+                if isSymlink {
+                    // 校验软链接目标是否存在；悬空软链接一律拒绝，防止经悬空软链接在目录外创建文件
+                    var targetSt = stat()
+                    guard stat(nextURL.path, &targetSt) == 0 else {
+                        return nil
+                    }
+                    let realTarget = nextURL.resolvingSymlinksInPath().standardizedFileURL
+                    guard isInsideRoot(realTarget.path) else {
+                        return nil
+                    }
+                    currentURL = realTarget
+                } else {
+                    currentURL = nextURL
                 }
-                missingTail.insert(name, at: 0)
-                probe = parent
-            }
-            let realAncestor = probe.resolvingSymlinksInPath().standardizedFileURL
-            guard isInsideRoot(realAncestor.path) else {
+            } else if errno == ENOENT {
+                // 此组件尚不存在，后续组件均处于待创建状态；前置祖先已全部校验在根目录内
+                missingMode = true
+                currentURL = nextURL
+            } else {
                 return nil
             }
-            var finalURL = realAncestor
-            for part in missingTail {
-                finalURL.appendPathComponent(part)
-            }
-            guard isInsideRoot(finalURL.standardizedFileURL.path) else {
-                return nil
-            }
-            return ResolvedJailPath(virtualPath: normalizedVirtual, realURL: finalURL.standardizedFileURL)
+        }
+
+        let finalURL = currentURL.standardizedFileURL
+        guard isInsideRoot(finalURL.path) else {
+            return nil
+        }
+        return ResolvedJailPath(virtualPath: normalizedVirtual, realURL: finalURL)
+    }
+
+    /// 严格仅删除普通文件或软链接（绝不递归删除目录）
+    public func removeFileOnly(at url: URL) throws {
+        guard isInsideRoot(url.path), url.path != rootRealPath else {
+            throw JailRemovalError.permissionDenied
+        }
+        var lst = stat()
+        guard lstat(url.path, &lst) == 0 else {
+            throw errno == ENOENT ? JailRemovalError.notFound : JailRemovalError.systemError(errno)
+        }
+        if (lst.st_mode & S_IFMT) == S_IFDIR {
+            throw JailRemovalError.isDirectory
+        }
+        guard Darwin.unlink(url.path) == 0 else {
+            let err = errno
+            if err == EACCES || err == EPERM { throw JailRemovalError.permissionDenied }
+            if err == ENOENT { throw JailRemovalError.notFound }
+            throw JailRemovalError.systemError(err)
+        }
+    }
+
+    /// 严格仅删除空目录（调用 POSIX rmdir，绝不递归清空非空目录）
+    public func removeEmptyDirectoryOnly(at url: URL) throws {
+        guard isInsideRoot(url.path), url.path != rootRealPath else {
+            throw JailRemovalError.permissionDenied
+        }
+        var lst = stat()
+        guard lstat(url.path, &lst) == 0 else {
+            throw errno == ENOENT ? JailRemovalError.notFound : JailRemovalError.systemError(errno)
+        }
+        guard (lst.st_mode & S_IFMT) == S_IFDIR else {
+            throw JailRemovalError.notDirectory
+        }
+        guard Darwin.rmdir(url.path) == 0 else {
+            let err = errno
+            if err == ENOTEMPTY || err == EEXIST { throw JailRemovalError.notEmpty }
+            if err == EACCES || err == EPERM { throw JailRemovalError.permissionDenied }
+            if err == ENOENT { throw JailRemovalError.notFound }
+            throw JailRemovalError.systemError(err)
         }
     }
 
@@ -160,16 +238,45 @@ public final class FileSystemJail {
         return String(flags.map { (mode & $0.0) != 0 ? $0.1 : "-" })
     }
 
-    private static func formatUnixListDate(_ date: Date) -> String {
+    private static func threadLocalFormatter(key: String, format: String, utc: Bool = false) -> DateFormatter {
+        let dict = Thread.current.threadDictionary
+        if let cached = dict[key] as? DateFormatter {
+            return cached
+        }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        if utc {
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        }
+        formatter.dateFormat = format
+        dict[key] = formatter
+        return formatter
+    }
+
+    public static func formatUTCCompactTimestamp(_ date: Date) -> String {
+        let formatter = threadLocalFormatter(
+            key: "com.ftpsftpserver.fmt.utcCompact",
+            format: "yyyyMMddHHmmss",
+            utc: true
+        )
+        return formatter.string(from: date)
+    }
+
+    private static func formatUnixListDate(_ date: Date) -> String {
         let sixMonths: TimeInterval = 180 * 24 * 3600
         if abs(date.timeIntervalSinceNow) > sixMonths {
-            formatter.dateFormat = "MMM dd  yyyy"
+            let fmt = threadLocalFormatter(
+                key: "com.ftpsftpserver.fmt.unixOld",
+                format: "MMM dd  yyyy"
+            )
+            return fmt.string(from: date)
         } else {
-            formatter.dateFormat = "MMM dd HH:mm"
+            let fmt = threadLocalFormatter(
+                key: "com.ftpsftpserver.fmt.unixRecent",
+                format: "MMM dd HH:mm"
+            )
+            return fmt.string(from: date)
         }
-        return formatter.string(from: date)
     }
 
     public static func mlsdFacts(for url: URL, displayName: String? = nil) -> String? {
@@ -181,11 +288,7 @@ public final class FileSystemJail {
         let typeStr = fileType == .typeDirectory ? "dir" : "file"
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         let modDate = (attrs[.modificationDate] as? Date) ?? Date()
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMddHHmmss"
-        let modify = formatter.string(from: modDate)
+        let modify = formatUTCCompactTimestamp(modDate)
         return "type=\(typeStr);size=\(size);modify=\(modify); \(name)"
     }
 }

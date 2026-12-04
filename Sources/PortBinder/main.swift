@@ -89,6 +89,13 @@ private func connectUnixSocket(path: String) -> Int32 {
         close(fd)
         fail("无法连接主进程 Unix Socket: errno=\(err)")
     }
+
+    // 强制设置 5 秒收发超时，避免主进程异常退出后残留孤儿 root 进程
+    var yes: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var tv = timeval(tv_sec: 5, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     return fd
 }
 
