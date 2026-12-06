@@ -339,12 +339,28 @@ public enum ConnectionURLBuilder {
         return port == 22 ? "sftp://\(userPart)\(ip)" : "sftp://\(userPart)\(ip):\(port)"
     }
 
-    public static func sftpCommand(ip: String, port: UInt16, username: String, allowAnonymous: Bool) -> String {
-        if allowAnonymous {
-            return port == 22 ? "sftp \(ip)" : "sftp -P \(port) \(ip)"
+    private static let shellSafeTargetAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "._-@:")
+        return set
+    }()
+
+    private static func shellQuoteIfNeeded(_ value: String) -> String {
+        if !value.isEmpty && value.unicodeScalars.allSatisfy({ shellSafeTargetAllowed.contains($0) }) {
+            return value
         }
-        let user = username.isEmpty ? "share" : username
-        return port == 22 ? "sftp \(user)@\(ip)" : "sftp -P \(port) \(user)@\(ip)"
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    public static func sftpCommand(ip: String, port: UInt16, username: String, allowAnonymous: Bool) -> String {
+        let target: String
+        if allowAnonymous {
+            target = shellQuoteIfNeeded(ip)
+        } else {
+            let user = username.isEmpty ? "share" : username
+            target = shellQuoteIfNeeded("\(user)@\(ip)")
+        }
+        return port == 22 ? "sftp \(target)" : "sftp -P \(port) \(target)"
     }
 
     public static func qrPayload(

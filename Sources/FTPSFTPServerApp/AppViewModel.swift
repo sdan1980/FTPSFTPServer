@@ -15,6 +15,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var downloadHistory: [Double] = Array(repeating: 0, count: 60)
     @Published public var uploadHistory: [Double] = Array(repeating: 0, count: 60)
     @Published public var logs: [LogEntry] = []
+    @Published public var issueLogCount: Int = 0
     @Published public var toastMessage: String? = nil
     @Published public var boundInterfaceOfflineWarning: String? = nil
     @Published public var appLanguage: AppLanguage = L10n.preference
@@ -32,6 +33,7 @@ public final class AppViewModel: ObservableObject {
 
     private var metricsTimer: Timer?
     private var toastWorkItem: DispatchWorkItem?
+    private var cancellables = Set<AnyCancellable>()
 
     public init() {
         let loaded = ServerCoordinator.loadSavedConfig()
@@ -64,8 +66,14 @@ public final class AppViewModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.logs.append(entry)
+                if entry.level != .info {
+                    self.issueLogCount += 1
+                }
                 if self.logs.count > 500 {
-                    self.logs.removeFirst(self.logs.count - 500)
+                    let overflow = self.logs.count - 500
+                    let removedIssues = self.logs.prefix(overflow).filter { $0.level != .info }.count
+                    self.logs.removeFirst(overflow)
+                    self.issueLogCount = max(0, self.issueLogCount - removedIssues)
                 }
             }
         }
@@ -75,6 +83,44 @@ public final class AppViewModel: ObservableObject {
                 self?.applyInterfaces(list)
             }
         }
+
+        // 配置或端口输入变动后自动防抖持久化，避免未点击“启动”直接退出时丢失设置
+        $config
+            .dropFirst()
+            .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.persistCurrentConfigSilently()
+            }
+            .store(in: &cancellables)
+
+        Publishers.MergeMany([
+            $ftpPortText.dropFirst().eraseToAnyPublisher(),
+            $sftpPortText.dropFirst().eraseToAnyPublisher(),
+            $pasvStartText.dropFirst().eraseToAnyPublisher(),
+            $pasvEndText.dropFirst().eraseToAnyPublisher()
+        ])
+        .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
+        .sink { [weak self] _ in
+            self?.persistCurrentConfigSilently()
+        }
+        .store(in: &cancellables)
+    }
+
+    public func persistCurrentConfigSilently() {
+        var toSave = config
+        if let p = UInt16(ftpPortText.trimmingCharacters(in: .whitespaces)), p >= 1 {
+            toSave.ftpPort = p
+        }
+        if let p = UInt16(sftpPortText.trimmingCharacters(in: .whitespaces)), p >= 1 {
+            toSave.sftpPort = p
+        }
+        if let ps = UInt16(pasvStartText.trimmingCharacters(in: .whitespaces)),
+           let pe = UInt16(pasvEndText.trimmingCharacters(in: .whitespaces)),
+           ps >= 1024, pe >= 1024 {
+            toSave.ftpPassivePortStart = min(ps, pe)
+            toSave.ftpPassivePortEnd = max(ps, pe)
+        }
+        ServerCoordinator.saveConfig(toSave)
     }
 
     private func startMetricsTimer() {
@@ -362,6 +408,7 @@ public final class AppViewModel: ObservableObject {
     public func clearLogs() {
         coordinator.clearLogs()
         logs.removeAll()
+        issueLogCount = 0
     }
 
     // MARK: - 接入地址构造与剪贴板（实时跟随端口输入框变化并做标准 URL 编码）

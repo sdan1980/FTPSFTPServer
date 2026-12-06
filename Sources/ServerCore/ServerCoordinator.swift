@@ -87,13 +87,6 @@ public final class ServerCoordinator {
         return c
     }
 
-    public func recentLogs() -> [LogEntry] {
-        logLock.lock()
-        let copy = logs
-        logLock.unlock()
-        return copy
-    }
-
     public func clearLogs() {
         logLock.lock()
         logs.removeAll()

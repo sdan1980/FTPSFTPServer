@@ -6,27 +6,37 @@ import SystemConfiguration
 public final class NetworkInterfaceMonitor {
     private var pathMonitor: NWPathMonitor?
     private let queue = DispatchQueue(label: "com.ftpsftpserver.netmonitor")
+    private let lock = NSLock()
     private var onChange: (([NetworkInterfaceInfo]) -> Void)?
 
     public init() {}
 
     public func startMonitoring(onChange: @escaping ([NetworkInterfaceInfo]) -> Void) {
         stopMonitoring()
+        lock.lock()
         self.onChange = onChange
+        lock.unlock()
         onChange(Self.enumerateInterfaces())
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] _ in
+            guard let self = self else { return }
+            self.lock.lock()
+            let handler = self.onChange
+            self.lock.unlock()
+            guard let cb = handler else { return }
             let list = Self.enumerateInterfaces()
-            self?.onChange?(list)
+            cb(list)
         }
         monitor.start(queue: queue)
         self.pathMonitor = monitor
     }
 
     public func stopMonitoring() {
+        lock.lock()
+        onChange = nil
+        lock.unlock()
         pathMonitor?.cancel()
         pathMonitor = nil
-        onChange = nil
     }
 
     public static func enumerateInterfaces() -> [NetworkInterfaceInfo] {

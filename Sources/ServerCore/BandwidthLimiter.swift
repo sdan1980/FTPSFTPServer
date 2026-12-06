@@ -13,13 +13,6 @@ public final class BandwidthLimiter {
         self.lastRefill = ProcessInfo.processInfo.systemUptime
     }
 
-    public var isEnabled: Bool {
-        lock.lock()
-        let v = bytesPerSecond > 0
-        lock.unlock()
-        return v
-    }
-
     public func updateLimit(bytesPerSecond: Double) {
         lock.lock()
         self.bytesPerSecond = max(0, bytesPerSecond)

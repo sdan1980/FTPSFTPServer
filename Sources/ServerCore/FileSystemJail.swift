@@ -52,8 +52,6 @@ public final class FileSystemJail {
 
     // MARK: - 权限判断
 
-    public var canRead: Bool { true }
-
     public func canWrite(targetExists: Bool) -> Bool {
         switch permission {
         case .readOnly:

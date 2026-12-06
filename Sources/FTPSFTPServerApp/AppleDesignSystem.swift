@@ -37,7 +37,6 @@ public struct VisualEffectBackground: NSViewRepresentable {
 
 public enum HIGTheme {
     public static let cardCornerRadius: CGFloat = 10
-    public static let controlCornerRadius: CGFloat = 6
     public static let sidebarWidth: CGFloat = 212
     public static let pagePadding: CGFloat = 20
 
@@ -47,10 +46,6 @@ public enum HIGTheme {
 
     public static var cardBackground: Color {
         Color(NSColor.controlBackgroundColor)
-    }
-
-    public static var subtleFill: Color {
-        Color(NSColor.quaternaryLabelColor).opacity(0.35)
     }
 
     public static var hairlineBorder: Color {

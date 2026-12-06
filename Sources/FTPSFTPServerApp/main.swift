@@ -142,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        viewModel.persistCurrentConfigSilently()
         viewModel.coordinator.stop()
         instanceLock.release()
     }

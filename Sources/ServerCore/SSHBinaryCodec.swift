@@ -5,9 +5,9 @@ import CommonCrypto
 
 /// 恒定时间字节/字符串比较，避免密码校验的时序侧信道差异
 public enum ConstantTime {
-    public static func equals(_ lhs: String, _ rhs: String) -> Bool {
-        let a = Array(lhs.utf8)
-        let b = Array(rhs.utf8)
+    public static func equals(_ lhs: Data, _ rhs: Data) -> Bool {
+        let a = Array(lhs)
+        let b = Array(rhs)
         let maxLen = max(a.count, b.count)
         var diff: UInt8 = (a.count == b.count) ? 0 : 1
         for i in 0..<maxLen {
@@ -16,6 +16,10 @@ public enum ConstantTime {
             diff |= (ca ^ cb)
         }
         return diff == 0
+    }
+
+    public static func equals(_ lhs: String, _ rhs: String) -> Bool {
+        equals(Data(lhs.utf8), Data(rhs.utf8))
     }
 }
 
@@ -88,10 +92,6 @@ public struct SSHReader {
 
     public init(_ data: Data) {
         self.bytes = Array(data)
-    }
-
-    public var remainingCount: Int {
-        max(0, bytes.count - offset)
     }
 
     public mutating func readByte() throws -> UInt8 {
@@ -515,7 +515,7 @@ public final class SSHCipherState {
             let macLen = mac?.digestLength ?? 32
             let receivedMAC = try SocketHelpers.readExact(fd: fd, count: macLen)
             let expectedMAC = computeMAC(seq: seq, unencryptedPacket: unencrypted)
-            guard receivedMAC == expectedMAC else {
+            guard ConstantTime.equals(receivedMAC, expectedMAC) else {
                 throw SSHProtocolError.cryptoError(L10n.t("HMAC 校验失败", "HMAC verification failed"))
             }
 

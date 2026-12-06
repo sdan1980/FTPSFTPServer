@@ -1,5 +1,35 @@
 # Changelog / 更新日志
 
+## v1.4.1 (2026-12-06)
+
+### English
+- **Data Safety & Protocol Security Hardening**:
+  - Prevented FTP `STOR` from creating or truncating target files before the data connection is established, protecting existing files when transfers fail with `425`.
+  - Checked SFTP's 64 open-handle limit before touching files on disk and properly surfaced file truncation errors.
+  - Enforced peer IP verification on FTP `PASV`/`EPSV` data connections to block same-LAN passive transfer hijacking.
+  - Rejected overlong FTP control lines (`> 4096` bytes) with `500 Line too long.` instead of splitting trailing bytes into a second command, and blocked `RNFR /` on the shared root directory.
+  - Switched SFTP `AES-CTR` HMAC verification to constant-time comparison (`ConstantTime.equals`), capped total SFTP auth probes per connection, and POSIX-quoted special usernames in copied `sftp` CLI commands.
+- **Concurrency, Performance & UX Fixes**:
+  - Extracted shared `TCPAcceptLoop` with synchronous listener shutdown wait, eliminating `EADDRINUSE` races on rapid stop/start restarts.
+  - Replenished SFTP `localWindowSize` when buffering concurrent `CHANNEL_DATA` during remote-window waits to prevent bidirectional deadlocks, and eliminated $O(n^2)$ head-shift buffer copies in `processSFTPBuffer()`.
+  - Clamped SFTP timestamps to `0...UInt32.max` to prevent post-2106 integer overflow crashes, reused upload buffers in FTP `STOR`, added debounced auto-save + quit-time persistence for all settings, and switched the log view to stable `LogEntry.id` diffing with incremental issue badges.
+  - Expanded end-to-end self-test suite to **59/59** checks, adding real OpenSSH `AES-256-CTR + HMAC-SHA2-256` transfers and full audit regression coverage.
+
+### 简体中文
+- **数据安全与协议防护加固**：
+  - 修复 FTP `STOR` 在数据连接建立前就清空原文件的问题，避免建连失败返回 `425` 时导致已有文件归零。
+  - 修复 SFTP 打开写入在检查 64 句柄上限前即截断磁盘文件的问题，并补齐截断错误处理。
+  - 为 FTP 被动端口（`PASV`/`EPSV`）补齐来源 IP 校验，防止同局域网旁路劫持传输。
+  - 修复 FTP 超长命令行（`> 4096` 字节）被拆成两条命令执行的缺陷（直接返回 `500 Line too long.` 并断开），同步禁止 `RNFR /` 重命名根目录。
+  - SFTP `AES-CTR` 模式 HMAC 校验升级为恒定时间比较（`ConstantTime.equals`），限制单连接认证探测总次数，并对复制的 `sftp` 终端命令进行 POSIX 单引号安全转义。
+- **并发稳定性、性能与体验优化**：
+  - 抽取 FTP/SFTP 共用的 `TCPAcceptLoop` 并同步等待监听 Socket 关闭，根治快速「停止 → 启动」同端口误报 `EADDRINUSE`。
+  - 修复 SFTP 窗口等待期间缓存并发数据未补发 `WINDOW_ADJUST` 的双向死锁，优化 `processSFTPBuffer()` 为单次游标消费消除 $O(n^2)$ 头部搬移。
+  - 钳位 SFTP 文件时间戳防 2106 年后溢出崩溃，复用 FTP 上传缓冲减少堆拷贝，新增配置自动防抖持久化与退出前兜底保存，并优化日志列表基于 `LogEntry.id` 稳定刷新。
+  - 自动化端到端测试扩展至 **59 / 59 项全通过**（新增真实 OpenSSH `AES-256-CTR + HMAC-SHA2-256` 双向传输及全部审计回归校验）。
+
+---
+
 ## v1.4.0 (2026-12-04)
 
 ### English

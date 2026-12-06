@@ -574,5 +574,141 @@ do {
     )
 }
 
+print("\n=== 11. Ponytail 审计修复回归测试：数据保护 + 超长行拦截 + CTR+HMAC + 同步停服 + Shell 转义 ===")
+do {
+    // 11a. #7: ConstantTime.equals(Data, Data)
+    let d1 = Data([0x01, 0x02, 0xFE, 0xFF])
+    let d2 = Data([0x01, 0x02, 0xFE, 0xFF])
+    let d3 = Data([0x01, 0x02, 0xFE, 0x00])
+    let d4 = Data([0x01, 0x02])
+    expect(
+        ConstantTime.equals(d1, d2) && !ConstantTime.equals(d1, d3) && !ConstantTime.equals(d1, d4),
+        "[Audit-#7] ConstantTime.equals(Data, Data) 恒定时间比对准确"
+    )
+
+    // 11b. #9: sftpCommand Shell 安全转义
+    let simpleCmd = ConnectionURLBuilder.sftpCommand(ip: "192.168.1.5", port: 22, username: "share", allowAnonymous: false)
+    let unsafeCmd = ConnectionURLBuilder.sftpCommand(ip: "192.168.1.5", port: 2222, username: "a;rm -rf / 'x'", allowAnonymous: false)
+    expect(
+        simpleCmd == "sftp share@192.168.1.5"
+            && unsafeCmd == "sftp -P 2222 'a;rm -rf / '\\''x'\\''@192.168.1.5'",
+        "[Audit-#9] sftpCommand 对含特殊字符的用户名执行 POSIX 单引号安全转义"
+    )
+
+    // 11c. #1, #5, #8, #4: FTP STOR 建连失败不清空原文件 + 超长行断开不执行尾部命令 + RNFR / 拒绝 + stop 同步释放端口
+    let (listenerFD, port) = try SocketHelpers.bindTCPListener(host: "127.0.0.1", port: 0)
+    var cfg = ServerConfig.defaultConfig()
+    cfg.rootDirectory = tempRoot.path
+    cfg.permission = .readWrite
+    cfg.ftpPort = port
+    cfg.username = "tester"
+    cfg.password = "pass1234"
+    let jail = try FileSystemJail(rootDirectory: tempRoot.path, permission: .readWrite)
+    let tracker = TrafficTracker()
+    let ftp = FTPServer(listenerFD: listenerFD, config: cfg, jail: jail, tracker: tracker) { _, _, _ in }
+    ftp.start()
+
+    let preciousFile = tempRoot.appendingPathComponent("precious.txt")
+    try "DO NOT TRUNCATE ME".write(to: preciousFile, atomically: true, encoding: .utf8)
+
+    if let fd = SocketHelpers.connectWithTimeout(host: "127.0.0.1", port: port, timeoutMs: 3000) {
+        defer { SocketHelpers.closeQuietly(fd) }
+        SocketHelpers.configureClientSocket(fd, timeoutSeconds: 5)
+        func sendLine(_ cmd: String) -> String {
+            try? SocketHelpers.writeAll(fd: fd, data: Data((cmd + "\r\n").utf8))
+            return (try? SocketHelpers.readLineCRLF(fd: fd)) ?? ""
+        }
+        _ = try? SocketHelpers.readLineCRLF(fd: fd) // 220
+        _ = sendLine("USER tester")
+        _ = sendLine("PASS pass1234")
+
+        // 未发 PASV/PORT 直接 STOR，先收 150 再收 425，且原文件内容完好无损
+        let r150 = sendLine("STOR precious.txt")
+        let r425 = (try? SocketHelpers.readLineCRLF(fd: fd)) ?? ""
+        let stillIntact = ((try? String(contentsOf: preciousFile, encoding: .utf8)) ?? "") == "DO NOT TRUNCATE ME"
+        expect(
+            r150.hasPrefix("150") && r425.hasPrefix("425") && stillIntact,
+            "[Audit-#1] FTP STOR 未建数据连接返回 425 且已有原文件内容完好未归零"
+        )
+
+        // RNFR / 必须被拒绝
+        let rnfrRoot = sendLine("RNFR /")
+        expect(rnfrRoot.hasPrefix("550"), "[Audit-#8] FTP RNFR / 禁止重命名共享根目录 (\(rnfrRoot))")
+
+        // 超长命令行（> 4096 字节无换行，尾部夹带 DELE precious.txt）必须报错 500 断开且绝不执行尾部命令
+        let longPayload = "NOOP " + String(repeating: "A", count: 4200) + "\r\nDELE precious.txt\r\n"
+        try? SocketHelpers.writeAll(fd: fd, data: Data(longPayload.utf8))
+        let overlongResp = (try? SocketHelpers.readLineCRLF(fd: fd)) ?? ""
+        Thread.sleep(forTimeInterval: 0.1)
+        expect(
+            overlongResp.hasPrefix("500") && FileManager.default.fileExists(atPath: preciousFile.path),
+            "[Audit-#5] FTP 超长命令行触发 500 断开且不将尾部当作新命令执行 (\(overlongResp))"
+        )
+    } else {
+        expect(false, "[Audit-#1/#5/#8] 连接本地 FTP 失败")
+    }
+
+    // #4: stop() 返回后零延迟立即同端口重绑，不应出现 EADDRINUSE
+    ftp.stop()
+    tracker.disconnectAll()
+    var immediateRebindOK = false
+    if let (reboundFD, _) = try? SocketHelpers.bindTCPListener(host: "127.0.0.1", port: port) {
+        immediateRebindOK = true
+        SocketHelpers.closeQuietly(reboundFD)
+    }
+    expect(immediateRebindOK, "[Audit-#4] FTPServer.stop() 返回后无需等待即可立即重绑同一端口")
+
+    // 11d. #10: 真实 OpenSSH sftp 强制协商 AES-256-CTR + HMAC-SHA2-256 加密传输与上传校验
+    let ctrKeyDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SFTPCTRTest-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: ctrKeyDir, withIntermediateDirectories: true, attributes: nil)
+    defer { try? FileManager.default.removeItem(at: ctrKeyDir) }
+
+    let (ctrFD, ctrPort) = try SocketHelpers.bindTCPListener(host: "127.0.0.1", port: 0)
+    var ctrCfg = ServerConfig.defaultConfig()
+    ctrCfg.rootDirectory = tempRoot.path
+    ctrCfg.permission = .readWrite
+    ctrCfg.sftpPort = ctrPort
+    ctrCfg.sftpAllowAnonymous = true
+    let ctrTracker = TrafficTracker()
+    let ctrServer = SFTPServer(listenerFD: ctrFD, config: ctrCfg, jail: jail, tracker: ctrTracker) { _, _, _ in }
+    ctrServer.start()
+
+    let ctrGot = ctrKeyDir.appendingPathComponent("ctr_got.txt")
+    let ctrSrc = ctrKeyDir.appendingPathComponent("ctr_src.txt")
+    let ctrPayload = String(repeating: "AES256-CTR-HMAC-SHA256-TEST-BLOCK-", count: 4000) // ~136 KB 触发多包与窗口流控
+    try ctrPayload.write(to: ctrSrc, atomically: true, encoding: .utf8)
+    let ctrBatch = ctrKeyDir.appendingPathComponent("ctr.batch")
+    try "put \(ctrSrc.path) ctr_uploaded.txt\nget ctr_uploaded.txt \(ctrGot.path)\nbye\n".write(to: ctrBatch, atomically: true, encoding: .utf8)
+
+    let ctrRes = runProcess("/usr/bin/sftp", args: [
+        "-P", "\(ctrPort)",
+        "-o", "Ciphers=aes256-ctr",
+        "-o", "MACs=hmac-sha2-256",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "PubkeyAuthentication=no",
+        "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no",
+        "-o", "BatchMode=yes",
+        "-b", ctrBatch.path,
+        "127.0.0.1"
+    ])
+    let ctrGotText = (try? String(contentsOf: ctrGot, encoding: .utf8)) ?? ""
+    expect(
+        ctrRes.exitCode == 0 && ctrGotText == ctrPayload,
+        "[Audit-#10/#7/#12] OpenSSH sftp 强制 AES-256-CTR + HMAC-SHA2-256 双向传输 136KB 完全一致 (exit=\(ctrRes.exitCode))"
+    )
+
+    ctrServer.stop()
+    ctrTracker.disconnectAll()
+    var sftpImmediateRebindOK = false
+    if let (reboundFD, _) = try? SocketHelpers.bindTCPListener(host: "127.0.0.1", port: ctrPort) {
+        sftpImmediateRebindOK = true
+        SocketHelpers.closeQuietly(reboundFD)
+    }
+    expect(sftpImmediateRebindOK, "[Audit-#4] SFTPServer.stop() 返回后无需等待即可立即重绑同一端口")
+}
+
 print("\n=== 测试结果汇总：通过 \(passed) 项，失败 \(failed) 项 ===")
 exit(failed == 0 ? 0 : 1)

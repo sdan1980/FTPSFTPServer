@@ -36,7 +36,6 @@ public enum AppLanguage: String, Codable, CaseIterable, Identifiable {
 /// 轻量级、线程安全、零第三方依赖的原生多语言引擎（兼容 Swift 5.3+ 与 Swift 6）
 public enum L10n {
     public static let defaultsKey = "FTPSFTPServer.AppLanguage"
-    public static let languageDidChangeNotification = Notification.Name("FTPSFTPServer.AppLanguageDidChange")
 
     private static let lock = NSLock()
     private static var _preference: AppLanguage = {
@@ -83,25 +82,14 @@ public enum L10n {
         effectiveLanguage == .zhHans
     }
 
-    /// 更新语言偏好并通知界面热刷新（无需重启应用）
+    /// 更新语言偏好并持久化
     public static func setPreference(_ language: AppLanguage, persist: Bool = true) {
         lock.lock()
-        let changed = (_preference != language)
         _preference = language
         lock.unlock()
 
         if persist {
             UserDefaults.standard.set(language.rawValue, forKey: defaultsKey)
-        }
-
-        if changed {
-            if Thread.isMainThread {
-                NotificationCenter.default.post(name: languageDidChangeNotification, object: language)
-            } else {
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(name: languageDidChangeNotification, object: language)
-                }
-            }
         }
     }
 

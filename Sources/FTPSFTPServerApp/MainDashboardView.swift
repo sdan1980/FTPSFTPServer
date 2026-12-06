@@ -263,8 +263,7 @@ public struct MainDashboardView: View {
         case .clients:
             return viewModel.snapshot.activeConnections.count
         case .logs:
-            let issueCount = viewModel.logs.filter { $0.level != .info }.count
-            return issueCount > 0 ? issueCount : nil
+            return viewModel.issueLogCount > 0 ? viewModel.issueLogCount : nil
         default:
             return nil
         }
@@ -1168,8 +1167,7 @@ public struct MainDashboardView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(entries.indices.reversed(), id: \.self) { idx in
-                            let entry = entries[idx]
+                        ForEach(Array(entries.reversed().enumerated()), id: \.element.id) { rowIndex, entry in
                             HStack(alignment: .top, spacing: 8) {
                                 Circle()
                                     .fill(logColor(entry.level))
@@ -1190,7 +1188,7 @@ public struct MainDashboardView: View {
                             }
                             .padding(.horizontal, HIGTheme.pagePadding)
                             .padding(.vertical, 6)
-                            .background(idx % 2 == 0 ? Color.clear : Color(NSColor.quaternaryLabelColor).opacity(0.12))
+                            .background(rowIndex % 2 == 0 ? Color.clear : Color(NSColor.quaternaryLabelColor).opacity(0.12))
                         }
                     }
                     .padding(.vertical, 6)

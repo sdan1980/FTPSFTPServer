@@ -3,23 +3,7 @@ import Darwin
 import CryptoKit
 
 public final class SFTPServer {
-    private let listenerFD: Int32
-    private let config: ServerConfig
-    private let jail: FileSystemJail
-    private let tracker: TrafficTracker
-    private let downloadLimiter: BandwidthLimiter
-    private let uploadLimiter: BandwidthLimiter
-    private let maxConnections: Int
-    private let hostKey: Curve25519.Signing.PrivateKey
-    private let authorizedKeys: [Data]
-    private let logHandler: (LogLevel, String, String) -> Void
-
-    private let acceptQueue = DispatchQueue(label: "com.ftpsftpserver.sftp.accept")
-
-    private let stateLock = NSLock()
-    private var isStopped = false
-    private var listenerClosed = false
-    private var activeSessionCount = 0
+    private let acceptLoop: TCPAcceptLoop
 
     public init(
         listenerFD: Int32,
@@ -32,136 +16,43 @@ public final class SFTPServer {
         hostKey: Curve25519.Signing.PrivateKey? = nil,
         logHandler: @escaping (LogLevel, String, String) -> Void
     ) {
-        self.listenerFD = listenerFD
-        self.config = config
-        self.jail = jail
-        self.tracker = tracker
-        self.downloadLimiter = downloadLimiter
-        self.uploadLimiter = uploadLimiter
-        self.maxConnections = max(1, maxConnections)
-        self.hostKey = hostKey ?? SSHHostKeyStore.loadOrGenerateEd25519HostKey { warn in
+        let resolvedHostKey = hostKey ?? SSHHostKeyStore.loadOrGenerateEd25519HostKey { warn in
             logHandler(.warning, "SFTP", warn)
         }
-        self.authorizedKeys = SSHHostKeyStore.parseAuthorizedEd25519Keys(config.authorizedPublicKeys)
-        self.logHandler = logHandler
+        let parsedAuthorizedKeys = SSHHostKeyStore.parseAuthorizedEd25519Keys(config.authorizedPublicKeys)
+
+        self.acceptLoop = TCPAcceptLoop(
+            listenerFD: listenerFD,
+            protocolTag: "SFTP",
+            queueLabel: "com.ftpsftpserver.sftp.accept",
+            maxConnections: maxConnections,
+            logHandler: logHandler,
+            onAccept: { clientFD, releaseSlot in
+                let session = SFTPSession(
+                    fd: clientFD,
+                    config: config,
+                    jail: jail,
+                    tracker: tracker,
+                    downloadLimiter: downloadLimiter,
+                    uploadLimiter: uploadLimiter,
+                    hostKey: resolvedHostKey,
+                    authorizedKeys: parsedAuthorizedKeys,
+                    logHandler: logHandler
+                )
+                Thread.detachNewThread {
+                    defer { releaseSlot() }
+                    session.run()
+                }
+            }
+        )
     }
 
     public func start() {
-        acceptQueue.async { [weak self] in
-            self?.acceptLoop()
-        }
+        acceptLoop.start()
     }
 
     public func stop() {
-        stateLock.lock()
-        if isStopped {
-            stateLock.unlock()
-            return
-        }
-        isStopped = true
-        stateLock.unlock()
-        // 仅 shutdown 唤醒 accept，唯一 close 归 acceptLoop 的 defer
-        SocketHelpers.shutdownOnly(listenerFD)
-    }
-
-    private func closeListenerOnce() {
-        stateLock.lock()
-        let shouldClose = !listenerClosed
-        listenerClosed = true
-        stateLock.unlock()
-        if shouldClose {
-            SocketHelpers.closeQuietly(listenerFD)
-        }
-    }
-
-    private func shouldStop() -> Bool {
-        stateLock.lock()
-        let v = isStopped
-        stateLock.unlock()
-        return v
-    }
-
-    private func tryAcquireSessionSlot() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        if activeSessionCount >= maxConnections {
-            return false
-        }
-        activeSessionCount += 1
-        return true
-    }
-
-    private func releaseSessionSlot() {
-        stateLock.lock()
-        activeSessionCount = max(0, activeSessionCount - 1)
-        stateLock.unlock()
-    }
-
-    private func acceptLoop() {
-        defer { closeListenerOnce() }
-        while !shouldStop() {
-            var pfd = pollfd(fd: listenerFD, events: Int16(POLLIN), revents: 0)
-            let pr = poll(&pfd, 1, 500)
-            if pr < 0 {
-                if errno == EINTR { continue }
-                if shouldStop() { break }
-                logHandler(.error, "SFTP", L10n.t("监听 poll 异常 (errno=\(errno))，退出监听循环", "Listener poll error (errno=\(errno)); exiting accept loop"))
-                break
-            }
-            if pr == 0 {
-                continue
-            }
-            if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
-                if !shouldStop() {
-                    logHandler(.warning, "SFTP", L10n.t("监听 Socket 状态异常，停止接收新连接", "Listener socket in abnormal state; stopping accept loop"))
-                }
-                break
-            }
-
-            var clientAddr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr -> Int32 in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    accept(listenerFD, saPtr, &len)
-                }
-            }
-            if clientFD < 0 {
-                let err = errno
-                if err == EINTR || err == ECONNABORTED || err == EAGAIN { continue }
-                if shouldStop() { break }
-                if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
-                    logHandler(.warning, "SFTP", L10n.t("系统句柄或内存紧张 (errno=\(err))，暂缓接收新连接", "System descriptor or memory pressure (errno=\(err)); throttling accepts"))
-                    Thread.sleep(forTimeInterval: 0.1)
-                    continue
-                }
-                logHandler(.error, "SFTP", L10n.t("accept 发生不可恢复错误 (errno=\(err))，退出监听", "Unrecoverable accept error (errno=\(err)); exiting listener"))
-                break
-            }
-
-            guard tryAcquireSessionSlot() else {
-                let peer = SocketHelpers.getPeerAddress(fd: clientFD)
-                logHandler(.warning, "SFTP", L10n.t("并发连接已达上限(\(maxConnections))，拒绝来自 \(peer) 的连接", "Connection limit reached (\(maxConnections)); rejected \(peer)"))
-                SocketHelpers.closeQuietly(clientFD)
-                continue
-            }
-
-            SocketHelpers.configureClientSocket(clientFD, timeoutSeconds: 300)
-            let session = SFTPSession(
-                fd: clientFD,
-                config: config,
-                jail: jail,
-                tracker: tracker,
-                downloadLimiter: downloadLimiter,
-                uploadLimiter: uploadLimiter,
-                hostKey: hostKey,
-                authorizedKeys: authorizedKeys,
-                logHandler: logHandler
-            )
-            Thread.detachNewThread { [weak self] in
-                defer { self?.releaseSessionSlot() }
-                session.run()
-            }
-        }
+        acceptLoop.stop()
     }
 }
 
@@ -267,7 +158,20 @@ private final class SFTPSession {
     private let disconnectLock = NSLock()
     private var isForceDisconnected = false
 
-    private let serverVersion = "SSH-2.0-FTPSFTPServer_1.2"
+    private static let supportedKex = ["curve25519-sha256", "curve25519-sha256@libssh.org"]
+    private static let supportedHostKey = ["ssh-ed25519"]
+    private static let supportedCiphers = [
+        SSHCipherAlgorithm.aes256GCM.rawValue,
+        SSHCipherAlgorithm.aes128GCM.rawValue,
+        SSHCipherAlgorithm.aes256CTR.rawValue,
+        SSHCipherAlgorithm.aes128CTR.rawValue
+    ]
+    private static let supportedMacs = [
+        SSHMacAlgorithm.hmacSHA256.rawValue,
+        SSHMacAlgorithm.hmacSHA512.rawValue
+    ]
+
+    private let serverVersion = "SSH-2.0-FTPSFTPServer"
     private var clientVersion = ""
     private var sshSessionID: Data?
 
@@ -278,7 +182,9 @@ private final class SFTPSession {
 
     private var authenticated = false
     private var authFailureCount = 0
+    private var totalAuthAttempts = 0
     private let maxAuthFailures = 6
+    private let maxTotalAuthAttempts = 20
     private let maxSFTPBufferBytes = 8 * 1024 * 1024
     private let maxOpenHandles = 64
 
@@ -466,22 +372,12 @@ private final class SFTPSession {
         var cookie = [UInt8](repeating: 0, count: 16)
         _ = SecRandomCopyBytes(kSecRandomDefault, 16, &cookie)
         w.writeRaw(Data(cookie))
-        w.writeNameList(["curve25519-sha256", "curve25519-sha256@libssh.org"])
-        w.writeNameList(["ssh-ed25519"])
-        let ciphers = [
-            SSHCipherAlgorithm.aes256GCM.rawValue,
-            SSHCipherAlgorithm.aes128GCM.rawValue,
-            SSHCipherAlgorithm.aes256CTR.rawValue,
-            SSHCipherAlgorithm.aes128CTR.rawValue
-        ]
-        let macs = [
-            SSHMacAlgorithm.hmacSHA256.rawValue,
-            SSHMacAlgorithm.hmacSHA512.rawValue
-        ]
-        w.writeNameList(ciphers)
-        w.writeNameList(ciphers)
-        w.writeNameList(macs)
-        w.writeNameList(macs)
+        w.writeNameList(Self.supportedKex)
+        w.writeNameList(Self.supportedHostKey)
+        w.writeNameList(Self.supportedCiphers)
+        w.writeNameList(Self.supportedCiphers)
+        w.writeNameList(Self.supportedMacs)
+        w.writeNameList(Self.supportedMacs)
         w.writeNameList(["none"])
         w.writeNameList(["none"])
         w.writeNameList([])
@@ -530,24 +426,14 @@ private final class SFTPSession {
         let firstKexFollows = try r.readBool()
         _ = try r.readUInt32()
 
-        let supportedKex = ["curve25519-sha256", "curve25519-sha256@libssh.org"]
-        let supportedHostKey = ["ssh-ed25519"]
-        let supportedCiphers = [
-            SSHCipherAlgorithm.aes256GCM.rawValue,
-            SSHCipherAlgorithm.aes128GCM.rawValue,
-            SSHCipherAlgorithm.aes256CTR.rawValue,
-            SSHCipherAlgorithm.aes128CTR.rawValue
-        ]
-        let supportedMacs = [SSHMacAlgorithm.hmacSHA256.rawValue, SSHMacAlgorithm.hmacSHA512.rawValue]
-
-        guard let chosenKex = negotiate(client: clientKexAlgs, server: supportedKex) else {
+        guard let chosenKex = negotiate(client: clientKexAlgs, server: Self.supportedKex) else {
             throw SSHProtocolError.unsupportedAlgorithm("KEX: \(clientKexAlgs.joined(separator: ","))")
         }
-        guard let chosenHostKey = negotiate(client: clientHostKeyAlgs, server: supportedHostKey) else {
+        guard let chosenHostKey = negotiate(client: clientHostKeyAlgs, server: Self.supportedHostKey) else {
             throw SSHProtocolError.unsupportedAlgorithm("HostKey: \(clientHostKeyAlgs.joined(separator: ","))")
         }
-        guard let c2sEncStr = negotiate(client: clientEncC2S, server: supportedCiphers),
-              let s2cEncStr = negotiate(client: clientEncS2C, server: supportedCiphers),
+        guard let c2sEncStr = negotiate(client: clientEncC2S, server: Self.supportedCiphers),
+              let s2cEncStr = negotiate(client: clientEncS2C, server: Self.supportedCiphers),
               let c2sCipher = SSHCipherAlgorithm(rawValue: c2sEncStr),
               let s2cCipher = SSHCipherAlgorithm(rawValue: s2cEncStr) else {
             throw SSHProtocolError.unsupportedAlgorithm("Cipher")
@@ -556,7 +442,7 @@ private final class SFTPSession {
         let c2sMac: SSHMacAlgorithm?
         if c2sCipher.isAEAD {
             c2sMac = nil
-        } else if let m = negotiate(client: clientMacC2S, server: supportedMacs), let alg = SSHMacAlgorithm(rawValue: m) {
+        } else if let m = negotiate(client: clientMacC2S, server: Self.supportedMacs), let alg = SSHMacAlgorithm(rawValue: m) {
             c2sMac = alg
         } else {
             throw SSHProtocolError.unsupportedAlgorithm("MAC C2S")
@@ -565,7 +451,7 @@ private final class SFTPSession {
         let s2cMac: SSHMacAlgorithm?
         if s2cCipher.isAEAD {
             s2cMac = nil
-        } else if let m = negotiate(client: clientMacS2C, server: supportedMacs), let alg = SSHMacAlgorithm(rawValue: m) {
+        } else if let m = negotiate(client: clientMacS2C, server: Self.supportedMacs), let alg = SSHMacAlgorithm(rawValue: m) {
             s2cMac = alg
         } else {
             throw SSHProtocolError.unsupportedAlgorithm("MAC S2C")
@@ -766,21 +652,7 @@ private final class SFTPSession {
             guard sftpActive else { return true }
             _ = try r.readUInt32() // recipient
             let chunk = try r.readData()
-            let chunkLen = UInt32(chunk.count)
-            if localWindowSize >= chunkLen {
-                localWindowSize -= chunkLen
-            } else {
-                localWindowSize = 0
-            }
-            if localWindowSize < 1024 * 1024 {
-                let replenish: UInt32 = 1024 * 1024
-                localWindowSize &+= replenish
-                var w = SSHWriter()
-                w.writeByte(SSHMsg.channelWindowAdjust)
-                w.writeUInt32(remoteChannelID)
-                w.writeUInt32(replenish)
-                try sendPacket(w.data)
-            }
+            try consumeLocalWindowAndReplenish(chunk.count)
 
             guard sftpBuffer.count + chunk.count <= maxSFTPBufferBytes else {
                 throw SSHProtocolError.invalidPacket(L10n.t("SFTP 接收缓冲超过上限(\(maxSFTPBufferBytes) 字节)", "SFTP receive buffer exceeded limit (\(maxSFTPBufferBytes) bytes)"))
@@ -836,6 +708,12 @@ private final class SFTPSession {
     // MARK: - 用户认证（密码 + Ed25519 公钥）
 
     private func handleUserauth(_ r: inout SSHReader) throws {
+        totalAuthAttempts += 1
+        if totalAuthAttempts > maxTotalAuthAttempts {
+            logHandler(.warning, "SFTP", L10n.t("\(remoteAddress) 认证探测次数过多(\(totalAuthAttempts) 次)，强制断开连接", "\(remoteAddress) exceeded max auth attempts (\(totalAuthAttempts)); disconnecting"))
+            throw SSHProtocolError.authFailed
+        }
+
         let username = try r.readString()
         let serviceName = try r.readString()
         let method = try r.readString()
@@ -958,6 +836,24 @@ private final class SFTPSession {
         try sendPacket(w.data)
     }
 
+    private func consumeLocalWindowAndReplenish(_ byteCount: Int) throws {
+        let chunkLen = UInt32(max(0, byteCount))
+        if localWindowSize >= chunkLen {
+            localWindowSize -= chunkLen
+        } else {
+            localWindowSize = 0
+        }
+        if localWindowSize < 1024 * 1024 {
+            let replenish: UInt32 = 1024 * 1024
+            localWindowSize &+= replenish
+            var w = SSHWriter()
+            w.writeByte(SSHMsg.channelWindowAdjust)
+            w.writeUInt32(remoteChannelID)
+            w.writeUInt32(replenish)
+            try sendPacket(w.data)
+        }
+    }
+
     // MARK: - 发送 SFTP 帧（自动分片 + 流控窗口等待）
 
     private func sendSFTPPacket(_ body: Data) throws {
@@ -974,7 +870,7 @@ private final class SFTPSession {
                 if waitIterations > 1024 || isDisconnected() {
                     throw SocketError.disconnected
                 }
-                // 等待客户端发送 WINDOW_ADJUST，同时缓存可能并发到达的 CHANNEL_DATA（带上限防护）
+                // 等待客户端发送 WINDOW_ADJUST，同时缓存可能并发到达的 CHANNEL_DATA 并同步补充本地窗口防死锁
                 let pkt = try readPacket()
                 var r = SSHReader(pkt)
                 let msgType = try r.readByte()
@@ -985,6 +881,7 @@ private final class SFTPSession {
                 } else if msgType == SSHMsg.channelData {
                     _ = try r.readUInt32()
                     let incoming = try r.readData()
+                    try consumeLocalWindowAndReplenish(incoming.count)
                     guard sftpBuffer.count + incoming.count <= maxSFTPBufferBytes else {
                         throw SSHProtocolError.invalidPacket(L10n.t("等待窗口期间 SFTP 接收缓冲超限", "SFTP receive buffer limit exceeded while waiting for window"))
                     }
@@ -1013,22 +910,32 @@ private final class SFTPSession {
     // MARK: - SFTP v3 子系统处理
 
     private func processSFTPBuffer() throws {
-        while sftpBuffer.count >= 4 {
-            let b0 = UInt32(sftpBuffer[sftpBuffer.startIndex])
-            let b1 = UInt32(sftpBuffer[sftpBuffer.startIndex + 1])
-            let b2 = UInt32(sftpBuffer[sftpBuffer.startIndex + 2])
-            let b3 = UInt32(sftpBuffer[sftpBuffer.startIndex + 3])
+        var cursor = sftpBuffer.startIndex
+        defer {
+            if cursor > sftpBuffer.startIndex {
+                if cursor >= sftpBuffer.endIndex {
+                    sftpBuffer.removeAll(keepingCapacity: true)
+                } else {
+                    sftpBuffer.removeSubrange(sftpBuffer.startIndex..<cursor)
+                }
+            }
+        }
+        while sftpBuffer.endIndex - cursor >= 4 {
+            let b0 = UInt32(sftpBuffer[cursor])
+            let b1 = UInt32(sftpBuffer[cursor + 1])
+            let b2 = UInt32(sftpBuffer[cursor + 2])
+            let b3 = UInt32(sftpBuffer[cursor + 3])
             let pktLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
             guard pktLen > 0, pktLen <= 4 * 1024 * 1024 else {
                 throw SSHProtocolError.invalidPacket(L10n.t("SFTP 包长度异常: \(pktLen)", "Invalid SFTP packet length: \(pktLen)"))
             }
-            if sftpBuffer.count < 4 + pktLen {
+            if sftpBuffer.endIndex - cursor < 4 + pktLen {
                 return
             }
-            let start = sftpBuffer.startIndex + 4
+            let start = cursor + 4
             let end = start + pktLen
             let pktBody = sftpBuffer.subdata(in: start..<end)
-            sftpBuffer.removeSubrange(sftpBuffer.startIndex..<end)
+            cursor = end
             try handleSFTPPacket(pktBody)
         }
     }
@@ -1347,6 +1254,10 @@ private final class SFTPSession {
         let exists = FileManager.default.fileExists(atPath: resolved.realURL.path)
 
         if wantsWrite {
+            guard openHandles.count < maxOpenHandles else {
+                try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Too many open handles")
+                return
+            }
             guard jail.canWrite(targetExists: exists) else {
                 logHandler(.warning, "SFTP", L10n.t("\(remoteAddress) 拒绝写入 \(resolved.virtualPath)（当前权限：\(jail.permission.shortName)）", "\(remoteAddress) write denied for \(resolved.virtualPath) (permission: \(jail.permission.shortName))"))
                 try sendSFTPStatus(id: requestID, code: SFTPStatusCode.permissionDenied, msg: "Permission denied")
@@ -1372,7 +1283,13 @@ private final class SFTPSession {
             }
             let appendOnly = (pflags & SFTPOpenFlags.append) != 0
             if (pflags & SFTPOpenFlags.trunc) != 0 {
-                try? fh.truncate(atOffset: 0)
+                do {
+                    try fh.truncate(atOffset: 0)
+                } catch {
+                    try? fh.close()
+                    try sendSFTPStatus(id: requestID, code: SFTPStatusCode.failure, msg: "Cannot truncate file")
+                    return
+                }
             }
             guard let key = allocateHandle(.file(handle: fh, url: resolved.realURL, virtualPath: resolved.virtualPath, writable: true, appendOnly: appendOnly)) else {
                 try? fh.close()
@@ -1439,7 +1356,9 @@ private final class SFTPSession {
         let rawPerm = (attrs[.posixPermissions] as? NSNumber)?.uint32Value ?? (isDir ? 0o755 : 0o644)
         let typeBits: UInt32 = isDir ? 0o040000 : 0o100000
         let mode = typeBits | (rawPerm & 0o7777)
-        let mtime = UInt32(max(0, Int(((attrs[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970)))
+        let rawMtime = ((attrs[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970
+        let clampedMtime = min(max(rawMtime, 0.0), Double(UInt32.max))
+        let mtime = UInt32(clampedMtime)
 
         let flags = SFTPAttrFlags.size | SFTPAttrFlags.uidGid | SFTPAttrFlags.permissions | SFTPAttrFlags.acModTime
         w.writeUInt32(flags)

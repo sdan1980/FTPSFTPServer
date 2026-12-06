@@ -6,6 +6,7 @@ public enum SocketError: LocalizedError {
     case privilegedBindFailed(String)
     case disconnected
     case timeout
+    case lineTooLong
     case invalidAddress(String)
 
     public var errorDescription: String? {
@@ -39,6 +40,8 @@ public enum SocketError: LocalizedError {
             return L10n.t("连接已断开", "Connection closed")
         case .timeout:
             return L10n.t("网络读取超时", "Network read timed out")
+        case .lineTooLong:
+            return L10n.t("客户端命令行过长", "Client command line exceeded maximum length")
         case .invalidAddress(let addr):
             return L10n.t("无效的绑定地址：\(addr)", "Invalid bind address: \(addr)")
         }
@@ -182,21 +185,6 @@ public enum SocketHelpers {
         }
     }
 
-    public static func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int) throws {
-        var total = 0
-        while total < count {
-            let n = Darwin.send(fd, bytes.advanced(by: total), count - total, 0)
-            if n < 0 {
-                if errno == EINTR { continue }
-                throw SocketError.disconnected
-            }
-            if n == 0 {
-                throw SocketError.disconnected
-            }
-            total += n
-        }
-    }
-
     public static func readExact(fd: Int32, count: Int) throws -> Data {
         if count == 0 { return Data() }
         var buffer = Data(count: count)
@@ -225,7 +213,8 @@ public enum SocketHelpers {
         var bytes: [UInt8] = []
         bytes.reserveCapacity(128)
         var ch: UInt8 = 0
-        while bytes.count < maxLength {
+        var sawNewline = false
+        while bytes.count <= maxLength {
             let n = Darwin.recv(fd, &ch, 1, 0)
             if n < 0 {
                 if errno == EINTR { continue }
@@ -236,14 +225,22 @@ public enum SocketHelpers {
             }
             if n == 0 {
                 if bytes.isEmpty { return nil }
+                sawNewline = true
                 break
             }
             if ch == 0x0A { // '\n'
+                sawNewline = true
                 break
             }
             if ch != 0x0D { // ignore '\r'
+                if bytes.count >= maxLength {
+                    throw SocketError.lineTooLong
+                }
                 bytes.append(ch)
             }
+        }
+        guard sawNewline else {
+            throw SocketError.lineTooLong
         }
         return String(bytes: bytes, encoding: .utf8) ?? String(bytes: bytes, encoding: .isoLatin1) ?? ""
     }
@@ -293,9 +290,23 @@ public enum SocketHelpers {
                 close(fd)
                 return nil
             }
-            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let pr = poll(&pfd, 1, timeoutMs)
-            guard pr > 0 else {
+            let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1000.0
+            var ready = false
+            while true {
+                let remainingMs = Int32(max(0, (deadline - ProcessInfo.processInfo.systemUptime) * 1000.0))
+                if remainingMs <= 0 { break }
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let pr = poll(&pfd, 1, remainingMs)
+                if pr < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if pr > 0 {
+                    ready = true
+                }
+                break
+            }
+            guard ready else {
                 close(fd)
                 return nil
             }
@@ -310,5 +321,168 @@ public enum SocketHelpers {
         // 恢复阻塞模式
         _ = fcntl(fd, F_SETFL, origFlags)
         return fd
+    }
+}
+
+/// FTP 与 SFTP 共用的 TCP 监听接收循环（带分段 poll 退避、连接上限槽位与同步等待关闭）
+final class TCPAcceptLoop {
+    private let listenerFD: Int32
+    private let protocolTag: String
+    private let maxConnections: Int
+    private let logHandler: (LogLevel, String, String) -> Void
+    private let onAccept: (Int32, @escaping () -> Void) -> Void
+    private let onLimitReached: ((Int32) -> Void)?
+
+    private let acceptQueue: DispatchQueue
+    private let loopExitGroup = DispatchGroup()
+    private let stateLock = NSLock()
+    private var isStarted = false
+    private var isStopped = false
+    private var listenerClosed = false
+    private var activeSessionCount = 0
+
+    init(
+        listenerFD: Int32,
+        protocolTag: String,
+        queueLabel: String,
+        maxConnections: Int,
+        logHandler: @escaping (LogLevel, String, String) -> Void,
+        onLimitReached: ((Int32) -> Void)? = nil,
+        onAccept: @escaping (Int32, @escaping () -> Void) -> Void
+    ) {
+        self.listenerFD = listenerFD
+        self.protocolTag = protocolTag
+        self.acceptQueue = DispatchQueue(label: queueLabel)
+        self.maxConnections = max(1, maxConnections)
+        self.logHandler = logHandler
+        self.onLimitReached = onLimitReached
+        self.onAccept = onAccept
+    }
+
+    func start() {
+        stateLock.lock()
+        guard !isStarted, !isStopped else {
+            stateLock.unlock()
+            return
+        }
+        isStarted = true
+        stateLock.unlock()
+
+        loopExitGroup.enter()
+        acceptQueue.async { [weak self] in
+            defer { self?.loopExitGroup.leave() }
+            self?.runLoop()
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        let wasStarted = isStarted
+        if isStopped {
+            stateLock.unlock()
+            if wasStarted {
+                _ = loopExitGroup.wait(timeout: .now() + 1.0)
+            }
+            return
+        }
+        isStopped = true
+        stateLock.unlock()
+
+        // 唤醒 poll/accept；若尚未 start 则直接关闭，若已 start 则等待监听循环安全退出并关闭 FD
+        SocketHelpers.shutdownOnly(listenerFD)
+        if wasStarted {
+            _ = loopExitGroup.wait(timeout: .now() + 1.0)
+        } else {
+            closeListenerOnce()
+        }
+    }
+
+    private func closeListenerOnce() {
+        stateLock.lock()
+        let shouldClose = !listenerClosed
+        listenerClosed = true
+        stateLock.unlock()
+        if shouldClose {
+            SocketHelpers.closeQuietly(listenerFD)
+        }
+    }
+
+    private func shouldStop() -> Bool {
+        stateLock.lock()
+        let v = isStopped
+        stateLock.unlock()
+        return v
+    }
+
+    private func tryAcquireSlot() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if activeSessionCount >= maxConnections {
+            return false
+        }
+        activeSessionCount += 1
+        return true
+    }
+
+    private func releaseSlot() {
+        stateLock.lock()
+        activeSessionCount = max(0, activeSessionCount - 1)
+        stateLock.unlock()
+    }
+
+    private func runLoop() {
+        defer { closeListenerOnce() }
+        while !shouldStop() {
+            var pfd = pollfd(fd: listenerFD, events: Int16(POLLIN), revents: 0)
+            let pr = poll(&pfd, 1, 100)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                if shouldStop() { break }
+                logHandler(.error, protocolTag, L10n.t("监听 poll 异常 (errno=\(errno))，退出监听循环", "Listener poll error (errno=\(errno)); exiting accept loop"))
+                break
+            }
+            if pr == 0 {
+                continue
+            }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                if !shouldStop() {
+                    logHandler(.warning, protocolTag, L10n.t("监听 Socket 状态异常，停止接收新连接", "Listener socket in abnormal state; stopping accept loop"))
+                }
+                break
+            }
+
+            var clientAddr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr -> Int32 in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    accept(listenerFD, saPtr, &len)
+                }
+            }
+            if clientFD < 0 {
+                let err = errno
+                if err == EINTR || err == ECONNABORTED || err == EAGAIN { continue }
+                if shouldStop() { break }
+                if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
+                    logHandler(.warning, protocolTag, L10n.t("系统句柄或内存紧张 (errno=\(err))，暂缓接收新连接", "System descriptor or memory pressure (errno=\(err)); throttling accepts"))
+                    Thread.sleep(forTimeInterval: 0.1)
+                    continue
+                }
+                logHandler(.error, protocolTag, L10n.t("accept 发生不可恢复错误 (errno=\(err))，退出监听", "Unrecoverable accept error (errno=\(err)); exiting listener"))
+                break
+            }
+
+            guard tryAcquireSlot() else {
+                let peer = SocketHelpers.getPeerAddress(fd: clientFD)
+                logHandler(.warning, protocolTag, L10n.t("并发连接已达上限(\(maxConnections))，拒绝来自 \(peer) 的连接", "Connection limit reached (\(maxConnections)); rejected \(peer)"))
+                onLimitReached?(clientFD)
+                SocketHelpers.closeQuietly(clientFD)
+                continue
+            }
+
+            SocketHelpers.configureClientSocket(clientFD, timeoutSeconds: 300)
+            onAccept(clientFD) { [weak self] in
+                self?.releaseSlot()
+            }
+        }
     }
 }

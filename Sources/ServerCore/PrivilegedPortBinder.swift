@@ -285,7 +285,9 @@ public enum PrivilegedPortBinder {
         var timedOut = false
         let timeoutWork = DispatchWorkItem {
             if process.isRunning {
+                resultLock.lock()
                 timedOut = true
+                resultLock.unlock()
                 process.terminate()
                 SocketHelpers.shutdownOnly(rawServerFD)
             }
@@ -313,6 +315,7 @@ public enum PrivilegedPortBinder {
         resultLock.lock()
         let fds = receivedFDs
         let recvErr = receiveError
+        let didTimeOut = timedOut
         resultLock.unlock()
 
         authLock.lock()
@@ -324,7 +327,7 @@ public enum PrivilegedPortBinder {
             throw SocketError.privilegedBindFailed(L10n.t("已取消服务启动。", "Server startup cancelled."))
         }
 
-        if timedOut {
+        if didTimeOut {
             for fd in fds.values { SocketHelpers.closeQuietly(fd) }
             throw SocketError.privilegedBindFailed(
                 L10n.t("等待管理员授权超时（120 秒），请重试或改用 1024 以上端口。", "Administrator authorization timed out (120s). Please try again or use a port above 1024.")

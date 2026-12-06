@@ -71,7 +71,7 @@ chmod +x scripts/build-app.sh scripts/build-dmg.sh
 ./scripts/build-dmg.sh
 ```
 
-> Pushing a `v*` tag (e.g. `git tag v1.4.0 && git push --tags`) triggers [.github/workflows/release.yml](.github/workflows/release.yml) to run the full self-test suite, compile a **Universal Binary (Apple Silicon + Intel)**, and publish `.dmg` and `.zip` artifacts to GitHub Releases.
+> Pushing a `v*` tag (e.g. `git tag v1.4.1 && git push --tags`) triggers [.github/workflows/release.yml](.github/workflows/release.yml) to run the full self-test suite, compile a **Universal Binary (Apple Silicon + Intel)**, and publish `.dmg` and `.zip` artifacts to GitHub Releases.
 
 ---
 
